@@ -8,6 +8,12 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
+mod throughput;
+use throughput::ThroughputWindow;
+
+#[cfg(test)]
+mod regression_tests;
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct EtaTelemetry {
     pub(crate) write_bytes: Option<u64>,
@@ -278,15 +284,6 @@ impl EtaRegimeModel {
         )
     }
 
-    fn recent_change_probability(&self) -> f64 {
-        self.hypotheses
-            .iter()
-            .filter(|hypothesis| hypothesis.run_length_s <= 2.5)
-            .map(|hypothesis| hypothesis.log_probability.exp())
-            .sum::<f64>()
-            .clamp(0.0, 1.0)
-    }
-
     fn log_rate_sigma(&self) -> f64 {
         self.hypotheses
             .first()
@@ -480,12 +477,18 @@ impl EtaCostModel {
         workload: &EtaWorkload,
         progress: EtaProgressTotals,
         capacity_bps: f64,
+        remaining_bytes: u64,
     ) -> (f64, f64) {
-        let mut producer_eta = 0.0;
+        let mut producer_eta = remaining_bytes as f64 / capacity_bps.max(1.0);
         let mut class_eta = 0.0;
         workload.for_each_remaining_segment(progress, |summary| {
             let (segment_eta, segment_class_eta) = self.summary_eta(summary, capacity_bps);
-            producer_eta += segment_eta;
+            // Completed-file counters retain the full size of in-flight files.
+            // Charge only their residual logical bytes, retaining any additional
+            // object/metadata cost learned for this segment.
+            let segment_byte_eta =
+                summary.file_bytes.iter().copied().sum::<u64>() as f64 / capacity_bps.max(1.0);
+            producer_eta += (segment_eta - segment_byte_eta).max(0.0);
             class_eta += segment_class_eta;
         });
         (producer_eta, class_eta)
@@ -518,26 +521,26 @@ impl EtaCostModel {
         capacity_bps: f64,
         drain_bps: Option<f64>,
         initial_backlog: u64,
+        mut remaining_bytes: u64,
     ) -> f64 {
         let mut producer_elapsed_s = 0.0;
         let mut downstream_queue = initial_backlog as f64;
         workload.for_each_remaining_segment(progress, |summary| {
-            let segment_bytes = summary.file_bytes.iter().copied().sum::<u64>() as f64;
-            let segment_elapsed_s = self.summary_eta(summary, capacity_bps).0;
+            let planned_bytes = summary.file_bytes.iter().copied().sum::<u64>();
+            let segment_bytes = planned_bytes.min(remaining_bytes);
+            remaining_bytes = remaining_bytes.saturating_sub(segment_bytes);
+            let segment_elapsed_s = (self.summary_eta(summary, capacity_bps).0
+                - planned_bytes as f64 / capacity_bps.max(1.0))
+            .max(0.0)
+                + segment_bytes as f64 / capacity_bps.max(1.0);
+            let segment_bytes = segment_bytes as f64;
             if segment_elapsed_s <= 0.0 || !segment_elapsed_s.is_finite() {
                 return;
             }
             if let Some(drain_bps) = drain_bps.filter(|rate| *rate > 0.0) {
                 if segment_bytes > 0.0 {
-                    let producer_bps = segment_bytes / segment_elapsed_s;
                     downstream_queue += segment_bytes;
-                    downstream_queue = (downstream_queue - drain_bps * segment_elapsed_s)
-                        .max(0.0)
-                        .max(if producer_bps > drain_bps {
-                            downstream_queue
-                        } else {
-                            0.0
-                        });
+                    downstream_queue = (downstream_queue - drain_bps * segment_elapsed_s).max(0.0);
                 } else {
                     downstream_queue = (downstream_queue - drain_bps * segment_elapsed_s).max(0.0);
                 }
@@ -688,14 +691,17 @@ pub(crate) struct TransferEtaEstimator {
     last_elapsed_s: Option<f64>,
     last_done: Option<u64>,
     last_model_sample: Option<EtaWorkSample>,
+    last_capacity_sample: Option<EtaWorkSample>,
     regime_start_s: f64,
-    change_since_s: Option<(f64, f64)>,
+    change_since_s: Option<(f64, f64, bool)>,
     zero_progress_s: f64,
     regime_model: EtaRegimeModel,
     cost_model: EtaCostModel,
     sequential_bps: Option<f64>,
     sequential_weight: f64,
     last_regime_change_s: Option<f64>,
+    read_completion_window: ThroughputWindow,
+    write_completion_window: ThroughputWindow,
     last_estimate: Option<EtaEstimate>,
     rng: EtaRng,
     prior_loaded: bool,
@@ -780,8 +786,11 @@ impl TransferEtaEstimator {
         workload: Option<EtaWorkload>,
         progress: Option<EtaProgressTotals>,
         telemetry: EtaTelemetry,
-        rates: TransferProgressRates,
+        _rates: TransferProgressRates,
     ) -> Option<f64> {
+        if !elapsed_s.is_finite() || elapsed_s < 0.0 {
+            return None;
+        }
         let done = done?;
         if total == 0 {
             return None;
@@ -873,12 +882,26 @@ impl TransferEtaEstimator {
                     let files = delta_progress.file_count();
                     let average_file_size = if files > 0 { delta_bytes / files } else { 0 };
                     let sequential_sample = if workload.is_some() && progress.is_some() {
-                        delta_bytes >= 4 * 1024 * 1024
-                            && (files == 0 || average_file_size >= 1024 * 1024)
+                        // A progressing in-flight stream can be arbitrarily
+                        // slow. A bytes-per-bucket floor would prevent learning
+                        // a genuine sub-4-MiB/s capacity collapse indefinitely.
+                        files == 0 || average_file_size >= 1024 * 1024
                     } else {
                         true
                     };
-                    self.update_capacity(rate, sequential_sample, elapsed_s, model_dt);
+                    // Measure consecutive positive samples across intervening
+                    // idle buckets: repeated read/write bursts must learn their
+                    // sustained delivery rate, not just the speed of each burst.
+                    let capacity_rate = self
+                        .last_capacity_sample
+                        .and_then(|previous| {
+                            let dt = elapsed_s - previous.elapsed_s;
+                            (dt > 0.0)
+                                .then(|| done_clamped.saturating_sub(previous.bytes) as f64 / dt)
+                        })
+                        .unwrap_or(rate);
+                    self.update_capacity(capacity_rate, sequential_sample, elapsed_s, model_dt);
+                    self.last_capacity_sample = Some(current_work_sample);
                     if workload.is_some() && progress.is_some() {
                         self.cost_model.observe(model_dt, delta_progress);
                     }
@@ -895,6 +918,14 @@ impl TransferEtaEstimator {
             }
         } else {
             self.last_model_sample = Some(current_work_sample);
+            self.last_capacity_sample = Some(current_work_sample);
+        }
+
+        // A genuine outage has no known end. Once it resumes, learn from new
+        // progress rather than projecting that old outage across all future bytes.
+        if self.zero_progress_s >= 5.0 {
+            self.last_capacity_sample = Some(current_work_sample);
+            self.regime_start_s = elapsed_s;
         }
 
         if self.zero_progress_s > 0.0 {
@@ -992,18 +1023,10 @@ impl TransferEtaEstimator {
             .zip(progress)
             .map(|(workload, progress)| {
                 self.cost_model
-                    .remaining_eta_s(workload, progress, capacity_bps)
+                    .remaining_eta_s(workload, progress, capacity_bps, remain)
             })
             .unwrap_or((byte_eta_s, 0.0));
-        let workload_model_active = workload.is_some()
-            && progress.is_some()
-            && (self.cost_model.confidence() > 0.05 || class_eta_s > 0.0);
-        let producer_eta_s = if workload_model_active {
-            producer_eta_s
-        } else {
-            producer_eta_s.max(remain as f64 / rate)
-        };
-        let pipeline_state = self.pipeline_state(telemetry, rates, elapsed_s);
+        let pipeline_state = self.pipeline_state(telemetry, elapsed_s);
         let pipeline_stage_eta_s = pipeline_state.and_then(|pipeline| pipeline.eta_s(remain));
         let ordered_pipeline_eta_s = workload.as_ref().zip(progress).zip(pipeline_state).map(
             |((workload, progress), pipeline)| {
@@ -1013,6 +1036,7 @@ impl TransferEtaEstimator {
                     capacity_bps,
                     pipeline.write_rate_bps,
                     pipeline.write_backlog,
+                    remain,
                 )
             },
         );
@@ -1054,8 +1078,14 @@ impl TransferEtaEstimator {
                 * (self.rng.normal() * self.regime_model.log_rate_sigma() * 0.35).exp();
             let sampled_producer = remaining_summary
                 .map(|summary| {
-                    self.cost_model
+                    let full_byte_eta =
+                        summary.file_bytes.iter().copied().sum::<u64>() as f64 / sampled_capacity;
+                    (self
+                        .cost_model
                         .sample_summary(summary, sampled_capacity, &mut self.rng)
+                        - full_byte_eta)
+                        .max(0.0)
+                        + remain as f64 / sampled_capacity
                 })
                 .unwrap_or(remain as f64 / sampled_capacity);
             let sampled_pipeline = pipeline_state.and_then(|pipeline| {
@@ -1071,17 +1101,16 @@ impl TransferEtaEstimator {
         let p10_s = forecast_samples
             .get(forecast_samples.len() * 10 / 100)
             .copied()
-            .unwrap_or(model_eta_s);
-        let p50_model_s = forecast_samples
-            .get(forecast_samples.len() * 50 / 100)
-            .copied()
-            .unwrap_or(model_eta_s);
+            .unwrap_or(model_eta_s)
+            .min(model_eta_s);
+        // Sampling quantifies uncertainty; it must not randomly move the point
+        // forecast on every UI tick when the actual transfer has not changed.
+        let p50_model_s = model_eta_s;
         let p90_s = forecast_samples
             .get(forecast_samples.len() * 90 / 100)
             .copied()
             .unwrap_or(model_eta_s)
             .max(p50_model_s);
-        let model_eta_s = p50_model_s.max(0.0);
         let workload_bound = class_eta_s > byte_eta_s * 0.25;
         let pipeline_bound = pipeline_eta_s
             .map(|pipeline| pipeline > producer_eta_s * 1.25)
@@ -1094,15 +1123,18 @@ impl TransferEtaEstimator {
             EtaActivity::Active
         };
         let model_finish_s = elapsed_s + model_eta_s;
-        let regime_changed = self.regime_model.recent_change_probability() > 0.65
-            || self
-                .last_regime_change_s
-                .map(|changed| elapsed_s - changed <= 2.0)
-                .unwrap_or(false);
-        if self.display_finish_s.is_none() || regime_changed {
+        let regime_changed = self
+            .last_regime_change_s
+            .map(|changed| elapsed_s - changed <= 5.0)
+            .unwrap_or(false);
+        if self.display_finish_s.is_none() {
             self.display_finish_s = Some(model_finish_s);
         } else if let Some(finish) = &mut self.display_finish_s {
-            let smoothing_s = 2.0 + 4.0 * (1.0 - confidence);
+            let smoothing_s = if regime_changed {
+                0.75
+            } else {
+                2.0 + 4.0 * (1.0 - confidence)
+            };
             let alpha = if dt > 0.0 {
                 1.0 - (-dt / smoothing_s).exp()
             } else {
@@ -1148,26 +1180,29 @@ impl TransferEtaEstimator {
         let ratio = previous.map(|old| rate / old.max(1.0));
         let candidate_s = ratio.and_then(|ratio| {
             if !(0.125..=8.0).contains(&ratio) {
-                Some(1.2)
+                Some(3.0)
             } else if !(0.60..=1.67).contains(&ratio) {
-                Some(2.5)
+                Some(4.0)
             } else {
                 None
             }
         });
         let mut regime_changed = false;
         if let Some(required_s) = candidate_s {
-            if self.change_since_s.is_none() {
-                self.change_since_s = Some(((elapsed_s - dt_s).max(0.0), required_s));
+            let slowing = ratio.is_some_and(|ratio| ratio < 1.0);
+            if self.change_since_s.is_none_or(|(_, required, direction)| {
+                direction != slowing || required != required_s
+            }) {
+                self.change_since_s = Some(((elapsed_s - dt_s).max(0.0), required_s, slowing));
             }
             if self
                 .change_since_s
-                .map(|(started, required)| elapsed_s - started >= required)
+                .map(|(started, required, _)| elapsed_s - started >= required)
                 .unwrap_or(false)
             {
                 self.regime_start_s = self
                     .change_since_s
-                    .map(|(started, _)| started)
+                    .map(|(started, _, _)| started)
                     .unwrap_or((elapsed_s - dt_s).max(0.0));
                 self.change_since_s = None;
                 regime_changed = true;
@@ -1184,8 +1219,10 @@ impl TransferEtaEstimator {
             self.regime_model = EtaRegimeModel::default();
             self.regime_model.observe(rate, dt_s);
             self.last_regime_change_s = Some(elapsed_s);
-        } else {
-            let alpha = 0.20;
+        } else if candidate_s.is_none() {
+            // Do not drag capacity towards an unconfirmed outlier while also
+            // waiting for evidence that it is a sustained change.
+            let alpha = 1.0 - (-dt_s / 4.5).exp();
             self.sequential_bps = Some(match self.sequential_bps {
                 Some(previous) => previous * (1.0 - alpha) + rate * alpha,
                 None => rate,
@@ -1195,11 +1232,19 @@ impl TransferEtaEstimator {
     }
 
     fn pipeline_state(
-        &self,
+        &mut self,
         telemetry: EtaTelemetry,
-        rates: TransferProgressRates,
         elapsed_s: f64,
     ) -> Option<EtaPipelineState> {
+        if !telemetry.aligned_pipeline_counters {
+            // Device-wide physical sectors are not remaining logical bytes:
+            // compression, sparse files, reflinks, FUSE and other writers all
+            // break that equivalence. Keep those counters in the throughput UI,
+            // but never use them as a hard bound on transfer completion time.
+            self.read_completion_window = ThroughputWindow::default();
+            self.write_completion_window = ThroughputWindow::default();
+            return None;
+        }
         let write_backlog = if telemetry.aligned_pipeline_counters {
             match (telemetry.write_bytes, telemetry.write_complete) {
                 (Some(submitted), Some(completed)) => submitted.saturating_sub(completed),
@@ -1216,55 +1261,20 @@ impl TransferEtaEstimator {
         } else {
             0
         };
-        let write_rate = rates
-            .write_complete_bps
-            .filter(|rate| *rate > 0.0)
-            .or_else(|| {
-                if elapsed_s > 1.0 {
-                    telemetry
-                        .write_complete
-                        .map(|completed| completed as f64 / elapsed_s)
-                        .filter(|rate| *rate > 0.0)
-                } else {
-                    None
-                }
-            });
-        let read_rate = rates
-            .read_complete_bps
-            .filter(|rate| *rate > 0.0)
-            .or_else(|| {
-                if elapsed_s > 1.0 {
-                    telemetry
-                        .read_complete
-                        .map(|completed| completed as f64 / elapsed_s)
-                        .filter(|rate| *rate > 0.0)
-                } else {
-                    None
-                }
-            });
-        let mut stage = EtaPipelineState {
+        let write_rate = self
+            .write_completion_window
+            .observe(elapsed_s, telemetry.write_complete)
+            .filter(|rate| *rate > 0.0);
+        let read_rate = self
+            .read_completion_window
+            .observe(elapsed_s, telemetry.read_complete)
+            .filter(|rate| *rate > 0.0);
+        let stage = EtaPipelineState {
             write_backlog,
             read_backlog,
             write_rate_bps: write_rate,
             read_rate_bps: read_rate,
         };
-        if telemetry.aligned_pipeline_counters {
-            let cumulative_write_rate = if elapsed_s > 1.0 {
-                telemetry
-                    .write_complete
-                    .map(|completed| completed as f64 / elapsed_s)
-            } else {
-                None
-            };
-            if let Some(rate) = cumulative_write_rate.filter(|rate| *rate > 0.0) {
-                stage.write_rate_bps = Some(
-                    stage
-                        .write_rate_bps
-                        .map(|current| current.min(rate))
-                        .unwrap_or(rate),
-                );
-            }
-        }
         (stage.write_rate_bps.is_some() || stage.read_rate_bps.is_some()).then_some(stage)
     }
 
