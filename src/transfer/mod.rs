@@ -29,5 +29,5 @@ pub(crate) use orchestrator::{
 };
 pub(crate) use remote::run_remote_transfer_mode;
 pub(crate) use rename::premerge_fast_rename_noncolliding_children;
-pub(crate) use rsync::run_rsync_transfer_os;
+pub(crate) use rsync::{run_rsync_transfer_os, RsyncCollisionPolicy};
 pub(crate) use telemetry::prefer_hdd_scheduler_for_paths;

@@ -13,7 +13,7 @@ use super::copy_engine::{
     remove_path_local_if_exists, verify_regular_file_pair,
 };
 use super::journal::TransferJournal;
-use super::rsync::run_rsync_transfer_sources;
+use super::rsync::{run_rsync_transfer_sources, RsyncCollisionPolicy};
 use super::telemetry::{counter_delta, device_io_deltas, proc_io_deltas, read_proc_io_counters};
 use crate::domain::{
     AtomicEtaProgress, ChangeItem, DeleteCleanupOutcome, DeviceIoDeltas, DeviceIoWindow,
@@ -862,7 +862,7 @@ fn run_multi_source_file_batch_inner(
             use_sudo,
             false,
             false,
-            true,
+            RsyncCollisionPolicy::for_mode(requested_mode),
         );
         transferred_bytes_total = transfer.bytes_done;
         transferred_elapsed_total_s = transfer.elapsed_s;

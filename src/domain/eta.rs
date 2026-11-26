@@ -78,6 +78,7 @@ impl EtaWorkSummary {
     pub(crate) fn add_op(&mut self, op: EtaWorkOp) {
         if op.is_metadata {
             self.metadata = self.metadata.saturating_add(1);
+            return;
         } else if op.is_dir {
             self.dirs = self.dirs.saturating_add(1);
             return;
@@ -362,3 +363,6 @@ impl AtomicEtaProgress {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -4,7 +4,7 @@
 use super::cleanup::cleanup_source_dirs;
 use super::journal::TransferJournal;
 use super::orchestrator::flush_destination_writes;
-use super::rsync::run_rsync_transfer;
+use super::rsync::{run_rsync_transfer, RsyncCollisionPolicy};
 use crate::domain::{Endpoint, LogLevel, RemoteSpec, SrcObjKind, TransferMode};
 use crate::output::{
     fmt_mode_word, log, log_transfer_complete, print_summary_rate_line, ENDC, FAIL, WARNING, WHITE,
@@ -228,7 +228,13 @@ pub(crate) fn run_remote_transfer_mode(
         };
     let start_ts = Instant::now();
     let transfer = run_rsync_transfer(
-        &src_path, &dst_path, 0, use_sudo, false, sync_mode, !sync_mode,
+        &src_path,
+        &dst_path,
+        0,
+        use_sudo,
+        false,
+        sync_mode,
+        RsyncCollisionPolicy::for_mode(requested_mode),
     );
 
     let result = if transfer.rc == 0 {

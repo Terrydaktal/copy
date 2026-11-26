@@ -85,6 +85,7 @@ pub(crate) fn print_help() {
     println!("  -b, --backup          Create a timestamped backup when destination data will be merged or overwritten.");
     println!("  --sync              Native exact-tree sync with destination deletions (rsync-style semantics).");
     println!("                        Local transfers use the Rust backend; remote or --sudo transfers use rsync.");
+    println!("                        Uses Copy's size/mtime comparison; keeps source and deletes destination-only entries.");
     println!("                        Merge/sync semantics; not target replacement semantics like --overwrite.");
     println!("  --verify             Hash copied regular files with SHA-256 and verify the published destination bytes.");
     println!("                        Local Rust backend only; this adds a second read pass and is disabled by default.");
@@ -97,6 +98,7 @@ pub(crate) fn print_help() {
     println!("                        Use ',' for OR and '+' for AND.");
     println!("                        Default for copy: source:metadata-differs");
     println!("                        Default for move: source:always");
+    println!("                        Remote/--sudo backends use these defaults; custom policies are local Rust only.");
     println!("                        Preview identity always compares type, size, and modification time;");
     println!("                        the collision policy separately controls transfer.");
     println!("                        Examples: --collision source:size-differs");
@@ -119,7 +121,6 @@ pub(crate) fn print_help() {
         "{}",
         r#"normal_copy(S, D, options)
   |
-  |
   v
 Resolve effective target T
   |
@@ -141,46 +142,46 @@ What is S?
   +-- existing file
   |   |
   |   v
-  |  What is T?
-  |    +-- missing
-  |    |   create file at T
-  |    +-- existing file
-  |    |   apply file collision policy:
-	  |    |     copy default: --collision source:metadata-differs
-	  |    |       if type, size, or modification time differs: replace T with S
-	  |    |     move default: --collision source:always
-	  |    |       replace T with S before source cleanup
-  |    |     other examples:
-  |    |       --collision source:size-differs
-  |    |       --collision source:newer,larger
-  |    |       --collision dest:newer+larger
-  |    +-- existing directory
-  |        error
+  |   What is T?
+  |     +-- missing
+  |     |   create file at T
+  |     +-- existing file
+  |     |   apply file collision policy:
+  |     |     copy default: --collision source:metadata-differs
+  |     |       if type, size, or modification time differs: replace T with S
+  |     |     move default: --collision source:always
+  |     |       replace T with S before source cleanup
+  |     |     other examples:
+  |     |       --collision source:size-differs
+  |     |       --collision source:newer,larger
+  |     |       --collision dest:newer+larger
+  |     +-- existing directory
+  |         error
   |
   +-- existing directory
       |
       v
-     What is T?
-       +-- missing
-       |   create directory T
-       |   copy contents of S into T
-       +-- file
-       |   error
-       +-- directory
-           |
-           v
-          Is -o enabled?
-            +-- no
-            |   merge S into T recursively
-            |   for every child: apply this same decision tree
-            |   if source child file maps to existing target child file:
-            |     apply file collision policy
-            |   if -b is set:
-            |     back up existing target directory T before merge starts
-            +-- yes
-                overwrite T with S
-                if -b: back up existing directory T first
-                replace T with a copy of S"#
+      What is T?
+        +-- missing
+        |   create directory T
+        |   copy contents of S into T
+        +-- file
+        |   error
+        +-- directory
+            |
+            v
+            Is -o enabled?
+              +-- no
+              |   merge S into T recursively
+              |   for every child: apply this same decision tree
+              |   if source child file maps to existing target child file:
+              |     apply file collision policy
+              |   if -b is set:
+              |     back up existing target directory T before merge starts
+              +-- yes
+                  overwrite T with S
+                  if -b: back up existing directory T first
+                  replace T with a copy of S"#
     );
 }
 

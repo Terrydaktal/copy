@@ -79,13 +79,56 @@ All binaries expose a machine-readable identity for incident reports:
   - Move defaults to `source:always`: transfer the explicitly supplied source before source cleanup.
   - `source:size-differs`, `source:newer`, and other conditional policies remain available explicitly.
   - Preview `Mod`/`Ident` classification is policy-independent: regular files are `Ident` only when destination type, size, and modification time match. The selected collision policy separately controls whether they are transferred.
-  - Sync uses its own exact-mirror quick check and rejects `--collision`.
+  - Sync uses the same size/mtime quick-check principle as default copy, but rejects `--collision` so the source remains authoritative for mirroring.
 - `-v`, `--verbose`, `--showall`
   - Show hierarchical preview: up to 5 changed entries per level (modified first), expand only modified folders, and abbreviate remaining new/modified/unchanged/removed counts.
 - `--preview`
   - Run only the preview phase and exit (no confirmation prompt, no transfer).
 - `--preview-lite`
   - Faster preview-only mode that skips exact byte scanning when destination tree is brand-new.
+
+## Default Collision Behavior
+
+For colliding regular files, the defaults are:
+
+| Mode | Existing destination file | Destination-only entries | Source after success |
+| --- | --- | --- | --- |
+| Copy | Source replaces files whose size or modification time differs | Keep | Keep |
+| Move | Source wins even when size and modification time match | Keep | Remove only after successful transfer and safe cleanup |
+| Sync | Source replaces files whose size or modification time differs | Delete | Keep |
+
+Sync is a one-way mirror, not a two-way merge and not a move. Its regular-file
+comparison is not a third collision policy: it follows default Copy's metadata
+rule. Sync additionally reconciles conflicting entry types and destination-only
+entries. Source wins even when the destination is newer. Move's source-always
+default avoids treating matching metadata alone as grounds to skip replacing a
+colliding destination; separate cleanup checks still protect source deletion.
+
+The rsync backend now selects these defaults explicitly: normal size/mtime quick
+checks for Copy/Sync, and `--ignore-times` for Move. It does not implicitly enable
+`--size-only`. This applies to single-source, staged overwrite and multi-source
+local transfers, and supported remote copies/syncs. Remote moves remain refused.
+Explicit `--collision` overrides remain limited to non-sync Rust transfers.
+
+These are metadata checks, not a guarantee of byte identity. Timestamp precision
+is still backend-dependent: Rust compares fractional timestamps when both sides
+retain them and tolerates coarse whole-second timestamps; rsync retains its normal
+whole-second quick check. No new checksum pass or timestamp-granularity override
+is enabled by this policy fix.
+
+Focused requirements (owner: Copy transfer backends):
+
+| Requirement | Observable contract / automated check |
+| --- | --- |
+| COLLISION-COPY-METADATA | Equal-sized files with older or newer source mtimes are updated, while matching metadata and destination-only entries are preserved; real localhost SSH tests exercise both directions. |
+| COLLISION-MOVE-SOURCE | Source-always selects `--ignore-times`, replaces equal-size/equal-time differing content, and leaves source removal to the existing post-transfer cleanup. |
+| COLLISION-SYNC-MIRROR | Sync uses metadata comparisons, keeps sources and deletes destination-only entries only in sync mode. |
+| COLLISION-ARGV-SAFETY | Typed policy reaches single, staged, batch and remote dispatch; policy selection preserves privilege, deletion, partial-transfer and end-of-options arguments. |
+
+Coverage lives in `src/transfer/rsync.rs` and `tests/test_remote_ssh.py`. Ordinary
+Rust policy tests do not require rsync. Explicitly selected `real_rsync` tests
+require a local rsync binary and execute without privilege escalation; CI also
+runs the remote CLI tests against production and diagnostic artifacts.
 
 ## Backend Selection
 
@@ -138,6 +181,12 @@ cargo build --release
 The launcher `./copy` auto-builds the workspace binary at `../../target/release/copy-rs` when needed.
 
 ## Test
+
+`HELP-DECISION-TREE` (owner: Copy CLI) is covered by
+`test_help_decision_tree_has_aligned_space_only_branches`: the rendered help
+must use spaces rather than tabs, align nested questions and branch connectors,
+and retain the copy/move collision and overwrite decisions. It runs in the
+existing CLI suite against both production and diagnostic builds.
 
 ```bash
 python3 -m unittest discover -s tools/copy/tests -v

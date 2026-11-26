@@ -3,8 +3,8 @@
 use super::command::privileged_command_os;
 use super::telemetry::{counter_delta, device_io_deltas, proc_io_deltas};
 use crate::domain::{
-    DeviceIoWindow, ProcessIoWindow, ProgressSnapshot, RsyncStreamEvent, TransferOutcome,
-    TransferProgressRates,
+    DeviceIoWindow, ProcessIoWindow, ProgressSnapshot, RsyncStreamEvent, TransferMode,
+    TransferOutcome, TransferProgressRates,
 };
 use crate::output::{
     finish_progress_render_state, print_transfer_columns_header, print_transfer_progress_bars,
@@ -18,6 +18,24 @@ use std::process::{Command, Stdio};
 use std::sync::{mpsc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// The default collision decision, independent of sync deletion and move cleanup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RsyncCollisionPolicy {
+    MetadataDiffers,
+    SourceAlways,
+}
+
+impl RsyncCollisionPolicy {
+    pub(crate) fn for_mode(mode: TransferMode) -> Self {
+        match mode {
+            // Sync is copy mode plus destination-only cleanup, not a different
+            // collision rule. Keep rsync's existing timestamp granularity.
+            TransferMode::Copy => Self::MetadataDiffers,
+            TransferMode::Move => Self::SourceAlways,
+        }
+    }
+}
 
 pub(crate) fn parse_progress2_bytes(line: &str) -> Option<u64> {
     static PROGRESS_RE: OnceLock<Regex> = OnceLock::new();
@@ -130,7 +148,7 @@ pub(crate) fn run_rsync_transfer(
     use_sudo: bool,
     remove_source_during: bool,
     delete_destination_extras: bool,
-    size_only: bool,
+    collision_policy: RsyncCollisionPolicy,
 ) -> TransferOutcome {
     run_rsync_transfer_os(
         OsStr::new(src_path),
@@ -139,28 +157,26 @@ pub(crate) fn run_rsync_transfer(
         use_sudo,
         remove_source_during,
         delete_destination_extras,
-        size_only,
+        collision_policy,
     )
 }
 
-pub(crate) fn run_rsync_transfer_os(
+fn rsync_command(
     src_path: &OsStr,
     dst_path: &OsStr,
-    planned_bytes: u64,
     use_sudo: bool,
     remove_source_during: bool,
     delete_destination_extras: bool,
-    size_only: bool,
-) -> TransferOutcome {
-    super::copy_engine::install_interrupt_handler();
+    collision_policy: RsyncCollisionPolicy,
+) -> Vec<OsString> {
     let mut cmd: Vec<OsString> = vec![
         OsString::from("rsync"),
         OsString::from("-aH"),
         OsString::from("--partial"),
         OsString::from("--protect-args"),
     ];
-    if size_only {
-        cmd.push(OsString::from("--size-only"));
+    if collision_policy == RsyncCollisionPolicy::SourceAlways {
+        cmd.push(OsString::from("--ignore-times"));
     }
     if delete_destination_extras {
         cmd.push(OsString::from("--delete"));
@@ -175,7 +191,27 @@ pub(crate) fn run_rsync_transfer_os(
         dst_path.to_os_string(),
     ]);
 
-    let full_cmd = privileged_command_os(&cmd, use_sudo);
+    privileged_command_os(&cmd, use_sudo)
+}
+
+pub(crate) fn run_rsync_transfer_os(
+    src_path: &OsStr,
+    dst_path: &OsStr,
+    planned_bytes: u64,
+    use_sudo: bool,
+    remove_source_during: bool,
+    delete_destination_extras: bool,
+    collision_policy: RsyncCollisionPolicy,
+) -> TransferOutcome {
+    super::copy_engine::install_interrupt_handler();
+    let full_cmd = rsync_command(
+        src_path,
+        dst_path,
+        use_sudo,
+        remove_source_during,
+        delete_destination_extras,
+        collision_policy,
+    );
 
     let mut child = match Command::new(&full_cmd[0])
         .args(&full_cmd[1..])
@@ -387,7 +423,7 @@ pub(crate) fn run_rsync_transfer_sources(
     use_sudo: bool,
     remove_source_during: bool,
     delete_destination_extras: bool,
-    size_only: bool,
+    collision_policy: RsyncCollisionPolicy,
 ) -> TransferOutcome {
     if src_paths.len() <= 1 {
         return run_rsync_transfer_os(
@@ -400,7 +436,7 @@ pub(crate) fn run_rsync_transfer_sources(
             use_sudo,
             remove_source_during,
             delete_destination_extras,
-            size_only,
+            collision_policy,
         );
     }
 
@@ -422,7 +458,7 @@ pub(crate) fn run_rsync_transfer_sources(
             use_sudo,
             remove_source_during,
             delete_destination_extras && index + 1 == src_paths.len(),
-            size_only,
+            collision_policy,
         );
         aggregate.rc = transfer.rc;
         aggregate.bytes_done = aggregate.bytes_done.saturating_add(transfer.bytes_done);
@@ -441,7 +477,215 @@ pub(crate) fn run_rsync_transfer_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use filetime::FileTime;
+    use std::fs;
+    use std::path::Path;
     use std::sync::mpsc;
+
+    fn write_timed_file(path: &Path, content: &[u8], seconds: i64) {
+        fs::write(path, content).unwrap();
+        filetime::set_file_mtime(path, FileTime::from_unix_time(seconds, 0)).unwrap();
+    }
+
+    fn run_real_rsync(source: &Path, destination: &Path, policy: RsyncCollisionPolicy, sync: bool) {
+        let mut source_arg = source.as_os_str().to_os_string();
+        source_arg.push(std::path::MAIN_SEPARATOR_STR);
+        let cmd = rsync_command(
+            &source_arg,
+            destination.as_os_str(),
+            false,
+            false,
+            sync,
+            policy,
+        );
+        let output = Command::new(&cmd[0])
+            .args(&cmd[1..])
+            .env("LC_ALL", "C")
+            .output()
+            .expect("selected real-rsync tests require rsync installed on PATH");
+        assert!(
+            output.status.success(),
+            "rsync failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires rsync; run the real_rsync_ tests explicitly with --ignored"]
+    fn real_rsync_metadata_copy_updates_older_and_newer_but_skips_equal_metadata() {
+        const BASE_TIME: i64 = 1_780_000_000;
+        for (source_time, destination_time, expected) in [
+            (BASE_TIME - 2, BASE_TIME, b"source"),
+            (BASE_TIME + 2, BASE_TIME, b"source"),
+            (BASE_TIME, BASE_TIME, b"target"),
+        ] {
+            let fixture = tempfile::tempdir().unwrap();
+            let source = fixture.path().join("source");
+            let destination = fixture.path().join("destination");
+            fs::create_dir(&source).unwrap();
+            fs::create_dir(&destination).unwrap();
+            write_timed_file(&source.join("file"), b"source", source_time);
+            write_timed_file(&destination.join("file"), b"target", destination_time);
+            fs::write(destination.join("destination-only"), b"retain").unwrap();
+
+            run_real_rsync(
+                &source,
+                &destination,
+                RsyncCollisionPolicy::for_mode(TransferMode::Copy),
+                false,
+            );
+
+            assert_eq!(fs::read(destination.join("file")).unwrap(), expected);
+            assert_eq!(fs::read(source.join("file")).unwrap(), b"source");
+            assert_eq!(
+                fs::read(destination.join("destination-only")).unwrap(),
+                b"retain"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires rsync; run the real_rsync_ tests explicitly with --ignored"]
+    fn real_rsync_source_always_overwrites_equal_metadata_without_source_cleanup() {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("source");
+        let destination = fixture.path().join("destination");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        write_timed_file(&source.join("file"), b"source", 1_780_000_000);
+        write_timed_file(&destination.join("file"), b"target", 1_780_000_000);
+        fs::write(destination.join("destination-only"), b"retain").unwrap();
+        let source_meta = fs::metadata(source.join("file")).unwrap();
+        let destination_meta = fs::metadata(destination.join("file")).unwrap();
+        assert_eq!(source_meta.len(), destination_meta.len());
+        assert_eq!(
+            source_meta.modified().unwrap(),
+            destination_meta.modified().unwrap()
+        );
+
+        run_real_rsync(
+            &source,
+            &destination,
+            RsyncCollisionPolicy::for_mode(TransferMode::Move),
+            false,
+        );
+
+        assert_eq!(fs::read(destination.join("file")).unwrap(), b"source");
+        assert_eq!(fs::read(source.join("file")).unwrap(), b"source");
+        assert_eq!(
+            fs::read(destination.join("destination-only")).unwrap(),
+            b"retain"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires rsync; run the real_rsync_ tests explicitly with --ignored"]
+    fn real_rsync_sync_uses_metadata_copy_rule_and_deletes_only_destination_extras() {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("source");
+        let destination = fixture.path().join("destination");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        write_timed_file(&source.join("file"), b"source", 1_780_000_000);
+        write_timed_file(&destination.join("file"), b"target", 1_780_000_002);
+        write_timed_file(&source.join("same"), b"same", 1_780_000_000);
+        write_timed_file(&destination.join("same"), b"same", 1_780_000_000);
+        fs::write(destination.join("destination-only"), b"remove").unwrap();
+
+        run_real_rsync(
+            &source,
+            &destination,
+            RsyncCollisionPolicy::for_mode(TransferMode::Copy),
+            true,
+        );
+
+        assert_eq!(fs::read(destination.join("file")).unwrap(), b"source");
+        assert_eq!(fs::read(destination.join("same")).unwrap(), b"same");
+        assert!(!destination.join("destination-only").exists());
+        assert_eq!(fs::read(source.join("file")).unwrap(), b"source");
+        assert_eq!(fs::read(source.join("same")).unwrap(), b"same");
+    }
+
+    #[test]
+    fn default_collision_policy_depends_on_copy_or_move_not_sync_cleanup() {
+        assert_eq!(
+            RsyncCollisionPolicy::for_mode(TransferMode::Copy),
+            RsyncCollisionPolicy::MetadataDiffers
+        );
+        assert_eq!(
+            RsyncCollisionPolicy::for_mode(TransferMode::Move),
+            RsyncCollisionPolicy::SourceAlways
+        );
+    }
+
+    #[test]
+    fn collision_policy_and_cleanup_flags_are_independent_with_or_without_privilege() {
+        for use_sudo in [false, true] {
+            for remove_source in [false, true] {
+                for delete_extras in [false, true] {
+                    for policy in [
+                        RsyncCollisionPolicy::MetadataDiffers,
+                        RsyncCollisionPolicy::SourceAlways,
+                    ] {
+                        // Privileged commands are inspected as data only. This
+                        // test never launches sudo or changes user files.
+                        let cmd = rsync_command(
+                            OsStr::new("source"),
+                            OsStr::new("destination"),
+                            use_sudo,
+                            remove_source,
+                            delete_extras,
+                            policy,
+                        );
+                        let has = |option: &str| cmd.iter().any(|arg| arg == option);
+                        assert!(!has("--size-only"));
+                        assert!(!has("--update"));
+                        assert!(!has("--checksum"));
+                        assert_eq!(
+                            has("--ignore-times"),
+                            policy == RsyncCollisionPolicy::SourceAlways
+                        );
+                        assert_eq!(has("--delete"), delete_extras);
+                        assert_eq!(has("--remove-source-files"), remove_source);
+                        let executable_index = if use_sudo {
+                            assert_eq!(cmd[0], "sudo");
+                            assert_eq!(cmd[1], "--");
+                            2
+                        } else {
+                            0
+                        };
+                        assert_eq!(cmd[executable_index], "rsync");
+                        assert_eq!(
+                            &cmd[cmd.len() - 3..],
+                            ["--", "source", "destination"].map(OsString::from)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collision_policy_preserves_non_utf8_paths_and_operand_boundary() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let source = OsString::from_vec(b"-source-\xff".to_vec());
+        let destination = OsString::from_vec(b"-destination-\xfe".to_vec());
+        let cmd = rsync_command(
+            &source,
+            &destination,
+            false,
+            false,
+            false,
+            RsyncCollisionPolicy::MetadataDiffers,
+        );
+        assert_eq!(cmd[cmd.len() - 3], "--");
+        assert_eq!(cmd[cmd.len() - 2], source);
+        assert_eq!(cmd[cmd.len() - 1], destination);
+    }
+
     #[test]
     fn handle_rsync_stream_line_emits_progress_event() {
         let (tx, rx) = mpsc::sync_channel(8);

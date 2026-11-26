@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
+import errno
+import fcntl
 import os
+import pty
 import re
+import select
+import struct
 import subprocess
 import tempfile
+import termios
+import time
 import unittest
 from pathlib import Path
 
@@ -17,7 +24,58 @@ def strip_ansi(text):
     return ANSI_RE.sub("", text)
 
 
-def run_copy(args, cwd=None, confirm=False, env=None):
+def run_copy_terminal(command, cwd, env, confirm):
+    """Capture the real terminal renderer with a bounded, owned subprocess."""
+    master, slave = pty.openpty()
+    process = None
+    captured = bytearray()
+    deadline = time.monotonic() + 10.0
+    try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+        process = subprocess.Popen(
+            command,
+            cwd=str(cwd) if cwd else None,
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env=env,
+        )
+        os.close(slave)
+        slave = None
+        answered = False
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError(f"Copy terminal test timed out: {captured.decode(errors='replace')}")
+            ready, _, _ = select.select([master], [], [], min(remaining, 0.1))
+            if not ready:
+                continue
+            try:
+                chunk = os.read(master, 65_536)
+            except OSError as error:
+                if error.errno == errno.EIO:  # Linux PTY EOF after the slave closes.
+                    break
+                raise
+            if not chunk:
+                break
+            captured.extend(chunk)
+            if not answered and b"[Y/n]:" in captured:
+                os.write(master, b"y\n" if confirm else b"n\n")
+                answered = True
+        returncode = process.wait(timeout=max(deadline - time.monotonic(), 0.01))
+        return subprocess.CompletedProcess(command, returncode, captured.decode(errors="replace"), "")
+    finally:
+        try:
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+        finally:
+            os.close(master)
+            if slave is not None:
+                os.close(slave)
+
+
+def run_copy(args, cwd=None, confirm=False, env=None, tty=False):
     merged_env = os.environ.copy()
     # Integration tests must not mutate the user's persisted ETA priors or
     # operation journals.
@@ -26,14 +84,18 @@ def run_copy(args, cwd=None, confirm=False, env=None):
         merged_env["XDG_STATE_HOME"] = state_dir
         if env:
             merged_env.update(env)
-        proc = subprocess.run(
-            [str(COPY_BIN), *args],
-            cwd=str(cwd) if cwd else None,
-            input=("y\n" if confirm else "n\n"),
-            text=True,
-            capture_output=True,
-            env=merged_env,
-        )
+        command = [str(COPY_BIN), *args]
+        if tty:
+            proc = run_copy_terminal(command, cwd, merged_env, confirm)
+        else:
+            proc = subprocess.run(
+                command,
+                cwd=str(cwd) if cwd else None,
+                input=("y\n" if confirm else "n\n"),
+                text=True,
+                capture_output=True,
+                env=merged_env,
+            )
     combined = f"{proc.stdout}\n{proc.stderr}".strip()
     return proc.returncode, strip_ansi(combined), proc.stdout
 
@@ -59,6 +121,171 @@ def find_backups(parent, base_name):
 
 
 class CopyCliIntegrationTests(unittest.TestCase):
+    def assert_completed_file_progress(self, output, expected_files):
+        """Files count transfer entries, never directory or timestamp work."""
+        samples = []
+        for line in output.splitlines():
+            match = re.search(
+                r"Files\s+([0-9]+(?:\.[0-9]+)?)%\s+\[[^\]]*\]\s+([0-9,]+)\s*/\s*([0-9,]+)",
+                line,
+            )
+            if match:
+                samples.append((
+                    float(match.group(1)),
+                    int(match.group(2).replace(",", "")),
+                    int(match.group(3).replace(",", "")),
+                ))
+        self.assertTrue(samples, output)
+        previous_completed = 0
+        for percentage, completed, total in samples:
+            self.assertEqual(total, expected_files, output)
+            self.assertGreaterEqual(completed, previous_completed, output)
+            self.assertLessEqual(completed, total, output)
+            expected_percentage = completed * 100.0 / total if total else 100.0
+            self.assertAlmostEqual(percentage, expected_percentage, delta=0.01, msg=output)
+            previous_completed = completed
+        self.assertEqual(samples[-1], (100.0, expected_files, expected_files), output)
+
+    def test_progress_quick_directory_copy_counts_files_not_directory_metadata(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "source"
+            dst = Path(td) / "destination"
+            contents = {"root.txt": "root\n", "nested/data.txt": "nested\n", "zero": ""}
+            for relative, content in contents.items():
+                write_file(src / relative, content)
+            (src / "empty" / "nested").mkdir(parents=True)
+            dst.mkdir()
+
+            rc, out, _ = run_copy([str(src), str(dst)], confirm=True)
+
+            self.assertEqual(rc, 0, out)
+            self.assertIn("Copy complete.", out)
+            self.assertTrue((dst / src.name / "empty" / "nested").is_dir(), out)
+            for relative, content in contents.items():
+                self.assertEqual((dst / src.name / relative).read_text(), content, out)
+                self.assertEqual((src / relative).read_text(), content, out)
+            self.assert_completed_file_progress(out, len(contents))
+
+    def test_progress_terminal_redraw_finishes_with_actual_file_total(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "source"
+            dst = Path(td) / "destination"
+            contents = {"root.txt": "root\n", "nested/data.txt": "nested\n", "zero": ""}
+            for relative, content in contents.items():
+                write_file(src / relative, content)
+            (src / "empty").mkdir()
+            dst.mkdir()
+
+            rc, out, raw = run_copy([str(src), str(dst)], confirm=True, tty=True)
+
+            self.assertEqual(rc, 0, out)
+            self.assertIn("\x1b[?7l", raw, "the subprocess must use the terminal renderer")
+            self.assertIn("\x1b[2KFiles", raw, "the file progress line must be redrawn")
+            self.assertIn("Copy complete.", out)
+            for relative, content in contents.items():
+                self.assertEqual((dst / src.name / relative).read_text(), content, out)
+                self.assertEqual((src / relative).read_text(), content, out)
+            self.assertTrue((dst / src.name / "empty").is_dir(), out)
+            self.assert_completed_file_progress(out, len(contents))
+
+    def test_progress_merge_excludes_identical_and_unrelated_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "source"
+            dst = Path(td) / "destination"
+            transferred = {"new.txt": "new payload\n", "nested/changed.txt": "replacement payload\n"}
+            for relative, content in transferred.items():
+                write_file(src / relative, content)
+            write_file(dst / "nested" / "changed.txt", "old\n")
+            identical = ("same.txt", "nested/same.txt")
+            before_identical = {}
+            for relative in identical:
+                write_file(src / relative, "unchanged\n")
+                write_file(dst / relative, "unchanged\n")
+                for path in (src / relative, dst / relative):
+                    os.utime(path, (1_700_000_000, 1_700_000_000))
+                before_identical[relative] = (dst / relative).stat()
+            write_file(dst / "unrelated.txt", "keep destination-only\n")
+            (src / "empty").mkdir()
+
+            rc, out, _ = run_copy([str(src), str(dst), "-c"], confirm=True)
+
+            self.assertEqual(rc, 0, out)
+            self.assertIn("Copy complete.", out)
+            for relative, content in transferred.items():
+                self.assertEqual((dst / relative).read_text(), content, out)
+                self.assertEqual((src / relative).read_text(), content, out)
+            for relative in identical:
+                after = (dst / relative).stat()
+                self.assertEqual((dst / relative).read_text(), "unchanged\n", out)
+                self.assertEqual(after.st_ino, before_identical[relative].st_ino, out)
+                self.assertEqual(after.st_mtime_ns, before_identical[relative].st_mtime_ns, out)
+            self.assertEqual((dst / "unrelated.txt").read_text(), "keep destination-only\n", out)
+            self.assertTrue((dst / "empty").is_dir(), out)
+            self.assert_completed_file_progress(out, len(transferred))
+
+    def test_progress_move_merge_counts_files_not_directory_metadata(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "source"
+            dst = Path(td) / "destination"
+            transferred = {"root.txt": "replacement root\n", "nested/data.txt": "replacement nested\n"}
+            for relative, content in transferred.items():
+                write_file(src / relative, content)
+                write_file(dst / relative, "old\n")
+            (src / "empty").mkdir()
+            (dst / "empty").mkdir()
+            write_file(dst / "unrelated.txt", "keep\n")
+
+            rc, out, _ = run_copy(["--move", str(src), str(dst), "-c"], confirm=True)
+
+            self.assertEqual(rc, 0, out)
+            self.assertIn("Starting move (rust backend)", out)
+            self.assertFalse(src.exists(), out)
+            for relative, content in transferred.items():
+                self.assertEqual((dst / relative).read_text(), content, out)
+            self.assertEqual((dst / "unrelated.txt").read_text(), "keep\n", out)
+            self.assertTrue((dst / "empty").is_dir(), out)
+            self.assert_completed_file_progress(out, len(transferred))
+
+    def test_progress_sync_counts_files_not_metadata_or_destination_deletions(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "source"
+            dst = Path(td) / "destination"
+            transferred = {"new.txt": "new\n", "nested/changed.txt": "replacement\n"}
+            for relative, content in transferred.items():
+                write_file(src / relative, content)
+            write_file(dst / "nested" / "changed.txt", "old\n")
+            for path in (src / "same.txt", dst / "same.txt"):
+                write_file(path, "unchanged\n")
+                os.utime(path, (1_700_000_000, 1_700_000_000))
+            write_file(dst / "obsolete" / "remove.txt", "delete\n")
+            (src / "empty").mkdir()
+
+            rc, out, _ = run_copy([str(src), str(dst), "--sync", "-c"], confirm=True)
+
+            self.assertEqual(rc, 0, out)
+            self.assertIn("Copy complete.", out)
+            for relative, content in transferred.items():
+                self.assertEqual((dst / relative).read_text(), content, out)
+                self.assertEqual((src / relative).read_text(), content, out)
+            self.assertEqual((dst / "same.txt").read_text(), "unchanged\n", out)
+            self.assertFalse((dst / "obsolete").exists(), out)
+            self.assertTrue((dst / "empty").is_dir(), out)
+            self.assert_completed_file_progress(out, len(transferred))
+
+    def test_progress_directory_only_copy_completes_zero_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "source"
+            dst = Path(td) / "destination"
+            (src / "empty" / "nested").mkdir(parents=True)
+            dst.mkdir()
+
+            rc, out, _ = run_copy([str(src), str(dst)], confirm=True)
+
+            self.assertEqual(rc, 0, out)
+            self.assertTrue((src / "empty" / "nested").is_dir(), out)
+            self.assertTrue((dst / src.name / "empty" / "nested").is_dir(), out)
+            self.assert_completed_file_progress(out, 0)
+
     def test_create_destination_directory_keeps_source_basename(self):
         for move in (False, True):
             with self.subTest(move=move), tempfile.TemporaryDirectory() as td:
@@ -90,6 +317,40 @@ class CopyCliIntegrationTests(unittest.TestCase):
             self.assertEqual(conflict.read_text(), "keep")
             self.assertTrue(src.exists())
 
+    def test_help_decision_tree_has_aligned_space_only_branches(self):
+        rc, out, _ = run_copy(["--help"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("decision tree:\n", out)
+        tree = out.split("decision tree:\n", 1)[1]
+        self.assertNotIn("\t", tree, "tabs make branch alignment depend on the terminal")
+        self.assertTrue(all(line == line.rstrip() for line in tree.splitlines()))
+        self.assertIn(
+            "  |   v\n"
+            "  |   What is T?\n"
+            "  |     +-- missing\n"
+            "  |     |   create file at T",
+            tree,
+        )
+        self.assertIn(
+            "  |     +-- existing file\n"
+            "  |     |   apply file collision policy:\n"
+            "  |     |     copy default: --collision source:metadata-differs\n"
+            "  |     |       if type, size, or modification time differs: replace T with S\n"
+            "  |     |     move default: --collision source:always\n"
+            "  |     |       replace T with S before source cleanup",
+            tree,
+        )
+        self.assertIn("      v\n      What is T?\n        +-- missing", tree)
+        self.assertIn(
+            "        +-- directory\n"
+            "            |\n"
+            "            v\n"
+            "            Is -o enabled?\n"
+            "              +-- no",
+            tree,
+        )
+        self.assertIn("              +-- yes\n                  overwrite T with S", tree)
+
     def test_help_includes_expected_aliases(self):
         rc, out, _ = run_copy(["--help"])
         self.assertEqual(rc, 0)
@@ -101,6 +362,8 @@ class CopyCliIntegrationTests(unittest.TestCase):
         self.assertIn("--collision policy", out)
         self.assertIn("Default for copy: source:metadata-differs", out)
         self.assertIn("Default for move: source:always", out)
+        self.assertIn("Remote/--sudo backends use these defaults", out)
+        self.assertIn("Uses Copy's size/mtime comparison", out)
         self.assertIn("metadata-differs", out)
         self.assertIn("--collision source:size-differs", out)
         self.assertIn("--collision source:newer,larger", out)

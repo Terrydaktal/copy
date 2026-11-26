@@ -25,7 +25,7 @@ use crate::transfer::{
     premerge_fast_rename_noncolliding_children, remove_path_recursive,
     report_source_read_preflight_failures, run_command_capture_os, run_move_cleanup_phase,
     run_rsync_transfer_os, run_rust_transfer, run_sync_cleanup_phase, run_test_hook,
-    TransferJournal,
+    RsyncCollisionPolicy, TransferJournal,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -1403,7 +1403,7 @@ fn run_local_transfer_inner(request: LocalTransferRequest<'_>) -> i32 {
                         use_sudo,
                         false,
                         args.sync_mode,
-                        !args.sync_mode,
+                        RsyncCollisionPolicy::for_mode(requested_mode),
                     ),
                     TransferBackend::Rust => run_rust_transfer(
                         &src_mnt,
@@ -1790,7 +1790,7 @@ fn run_local_transfer_inner(request: LocalTransferRequest<'_>) -> i32 {
                 use_sudo,
                 false,
                 args.sync_mode,
-                !args.sync_mode,
+                RsyncCollisionPolicy::for_mode(requested_mode),
             ),
             TransferBackend::Rust => run_rust_transfer(
                 &src_mnt,
