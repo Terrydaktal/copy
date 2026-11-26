@@ -28,17 +28,34 @@ pub(crate) fn option_u64_saturating_add(a: Option<u64>, b: Option<u64>) -> Optio
 }
 
 pub(crate) fn dev_media_kind(path: &Path) -> MediaKind {
-    let mut probe = path;
-    let metadata = loop {
-        if let Ok(metadata) = fs::metadata(probe) {
-            break metadata;
+    device_id(path)
+        .map(media_kind_for_device)
+        .unwrap_or(MediaKind::Other)
+}
+
+pub(crate) fn batch_media_kind<'a>(paths: impl Iterator<Item = &'a Path>) -> MediaKind {
+    combine_devices(paths.map(device_id), media_kind_for_device)
+}
+
+fn combine_devices(
+    devices: impl Iterator<Item = Option<u64>>,
+    mut probe: impl FnMut(u64) -> MediaKind,
+) -> MediaKind {
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut combined = MediaKind::Nvme;
+    for device in devices {
+        if seen.insert(device) {
+            combined =
+                transfer_media_kind(combined, device.map(&mut probe).unwrap_or(MediaKind::Other));
+            if combined == MediaKind::Hdd {
+                break;
+            }
         }
-        probe = match probe.parent() {
-            Some(parent) if parent != probe => parent,
-            _ => return MediaKind::Other,
-        };
-    };
-    let device = metadata.dev();
+    }
+    combined
+}
+
+fn media_kind_for_device(device: u64) -> MediaKind {
     let sys_link = PathBuf::from(format!(
         "/sys/dev/block/{}:{}",
         nix::libc::major(device),
@@ -242,6 +259,29 @@ pub(crate) fn configure_rayon_threads_for_media(media: MediaKind) {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn batch_device_media_probes_distinct_devices_once_and_preserves_unknowns() {
+        let mut probes = Vec::new();
+        let media = combine_devices(
+            [Some(1), Some(1), Some(2), None, Some(2), None].into_iter(),
+            |dev| {
+                probes.push(dev);
+                MediaKind::Nvme
+            },
+        );
+        assert_eq!(probes, [1, 2]);
+        assert_eq!(media, MediaKind::Other);
+        let media = combine_devices(
+            [Some(1), None, Some(2), Some(3)].into_iter(),
+            |id| match id {
+                1 => MediaKind::Nvme,
+                2 => MediaKind::Hdd,
+                _ => panic!("no need to probe after the most conservative drive"),
+            },
+        );
+        assert_eq!(media, MediaKind::Hdd);
+    }
 
     #[test]
     fn dev_media_kind_probes_existing_parent_for_missing_target() {

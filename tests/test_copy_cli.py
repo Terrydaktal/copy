@@ -121,6 +121,29 @@ def find_backups(parent, base_name):
 
 
 class CopyCliIntegrationTests(unittest.TestCase):
+    def test_single_and_batch_previews_count_only_uncollided_regular_paths(self):
+        # COPY-PREVIEW-COUNT: nested basenames do not collide with root
+        # sources. Preserve dotfiles and arbitrary Unix filenames; do not
+        # follow directory symlinks or count the symlinks themselves.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source, destination = root / "src", root / "dst"
+            raw = os.fsdecode(b"raw-\xff")
+            for name in ("alpha", raw):
+                write_file(source / name, "source")
+            for name in ("alpha", raw, ".hidden", "nested/alpha", "nested/" + raw):
+                write_file(destination / name, "original")
+            (destination / "linked").symlink_to("nested", target_is_directory=True)
+            (destination / "broken").symlink_to("missing")
+            for names, uncollided in [(("alpha",), 4), (("alpha", raw), 3)]:
+                rc, out, _ = run_copy(["--preview", *(str(source / n) for n in names), str(destination)])
+                self.assertEqual(rc, 0, out)
+                row = next(line for line in out.splitlines() if line.startswith("Files |"))
+                self.assertEqual(int(row.split("|")[2].strip()), uncollided, out)
+                self.assertNotIn("Proceed with", out)
+                for name in ("alpha", raw):
+                    self.assertEqual((destination / name).read_bytes(), b"original")
+
     def assert_completed_file_progress(self, output, expected_files):
         """Files count transfer entries, never directory or timestamp work."""
         samples = []

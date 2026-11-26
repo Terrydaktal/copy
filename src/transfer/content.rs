@@ -25,7 +25,7 @@ pub(crate) fn regular_file_contents_equal(source: &Path, destination: &Path) -> 
     )
 }
 
-fn fill_chunk(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn fill_chunk(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0;
     while filled < buffer.len() {
         if interrupted() {

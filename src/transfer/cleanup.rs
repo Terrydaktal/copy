@@ -11,6 +11,7 @@ use crate::plan::{
 };
 use crate::runtime::symlink_targets_equal;
 use jwalk::WalkDir;
+use rustc_hash::FxHashMap;
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
@@ -327,6 +328,14 @@ pub(crate) fn cleanup_source_dirs_from_manifest(
     remove_root: bool,
     exclude_rel: Option<&str>,
 ) -> bool {
+    // Resolve raw paths once: searching the timestamp vector for every directory
+    // made a move's cleanup quadratic in the number of directories.
+    let mut directory_paths: FxHashMap<&str, &Path> = FxHashMap::default();
+    for entry in &manifest.dir_times {
+        directory_paths
+            .entry(entry.rel.as_str())
+            .or_insert(entry.relative_path.as_path());
+    }
     let mut success = true;
     for rel in manifest.dirs.iter().rev() {
         if exclude_rel
@@ -335,11 +344,9 @@ pub(crate) fn cleanup_source_dirs_from_manifest(
         {
             continue;
         }
-        let source_dir = manifest
-            .dir_times
-            .iter()
-            .find(|entry| entry.rel == *rel)
-            .map(|entry| src_root.join(&entry.relative_path))
+        let source_dir = directory_paths
+            .get(rel.as_str())
+            .map(|path| src_root.join(path))
             .unwrap_or_else(|| src_root.join(rel));
         if let Err(err) = fs::remove_dir(source_dir) {
             if err.kind() != io::ErrorKind::NotFound
@@ -628,6 +635,104 @@ mod tests {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
     use tempfile::tempdir;
+
+    fn directory_entry(rel: &str, path: PathBuf) -> crate::domain::ManifestDirTimeEntry {
+        crate::domain::ManifestDirTimeEntry {
+            rel: rel.to_owned(),
+            relative_path: path,
+            atime: filetime::FileTime::from_unix_time(0, 0),
+            mtime: filetime::FileTime::from_unix_time(0, 0),
+        }
+    }
+
+    #[test]
+    fn manifest_cleanup_keeps_raw_names_and_removes_children_before_parents() {
+        let root = tempdir().unwrap();
+        let raw = PathBuf::from(OsString::from_vec(vec![0xff]));
+        let child = raw.join("child");
+        fs::create_dir_all(root.path().join(&child)).unwrap();
+        fs::create_dir(root.path().join("%FF")).unwrap();
+        let raw_rel = fsx::encode_lossless_path(&raw);
+        let child_rel = fsx::encode_lossless_path(&child);
+        let manifest = TransferManifest {
+            dirs: vec![raw_rel.clone(), child_rel.clone()],
+            dir_times: vec![
+                directory_entry(&child_rel, child),
+                directory_entry(&raw_rel, raw.clone()),
+            ],
+            ..TransferManifest::default()
+        };
+        assert!(cleanup_source_dirs_from_manifest(
+            root.path(),
+            &manifest,
+            false,
+            None
+        ));
+        assert!(!root.path().join(raw).exists());
+        assert!(root.path().join("%FF").is_dir());
+        assert!(root.path().is_dir());
+    }
+
+    #[test]
+    fn manifest_cleanup_preserves_exclusions_nonempty_dirs_and_reports_type_errors() {
+        let root = tempdir().unwrap();
+        fs::create_dir(root.path().join("keep")).unwrap();
+        fs::create_dir(root.path().join("nonempty")).unwrap();
+        fs::write(root.path().join("nonempty/file"), b"keep").unwrap();
+        fs::write(root.path().join("changed-type"), b"keep").unwrap();
+        let manifest = TransferManifest {
+            dirs: vec!["keep".into(), "nonempty".into(), "missing".into()],
+            ..TransferManifest::default()
+        };
+        assert!(cleanup_source_dirs_from_manifest(
+            root.path(),
+            &manifest,
+            false,
+            Some("keep")
+        ));
+        assert!(root.path().join("keep").is_dir());
+        assert_eq!(
+            fs::read(root.path().join("nonempty/file")).unwrap(),
+            b"keep"
+        );
+        let changed = TransferManifest {
+            dirs: vec!["changed-type".into()],
+            ..TransferManifest::default()
+        };
+        assert!(!cleanup_source_dirs_from_manifest(
+            root.path(),
+            &changed,
+            false,
+            None
+        ));
+        assert_eq!(fs::read(root.path().join("changed-type")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn manifest_cleanup_handles_many_directories_and_keeps_first_duplicate_path() {
+        let root = tempdir().unwrap();
+        let mut manifest = TransferManifest::default();
+        for index in 0..1024 {
+            let rel = format!("directory-{index}");
+            fs::create_dir(root.path().join(&rel)).unwrap();
+            manifest.dirs.push(rel.clone());
+            manifest
+                .dir_times
+                .push(directory_entry(&rel, PathBuf::from(&rel)));
+        }
+        fs::create_dir(root.path().join("unrelated")).unwrap();
+        manifest
+            .dir_times
+            .push(directory_entry("directory-0", PathBuf::from("unrelated")));
+        assert!(cleanup_source_dirs_from_manifest(
+            root.path(),
+            &manifest,
+            false,
+            None
+        ));
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        assert!(root.path().join("unrelated").is_dir());
+    }
 
     #[test]
     fn sync_cleanup_deletes_exact_non_utf8_path_without_touching_percent_sibling() {

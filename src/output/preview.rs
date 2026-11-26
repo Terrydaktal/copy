@@ -8,11 +8,12 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Default, Clone)]
 pub(crate) struct TreeNode {
     children: FxHashMap<String, TreeNode>,
-    state: Option<String>,
+    state: Option<&'static str>,
     is_dir: bool,
     explicit_added_dir: bool,
 }
@@ -26,30 +27,29 @@ pub(crate) fn build_change_tree(items: &[ChangeItem]) -> TreeNode {
     };
 
     for it in items {
-        let mut p = it.rel.trim().trim_start_matches("./").to_string();
+        let mut p = it.rel.trim().trim_start_matches("./");
         if p.is_empty() {
             continue;
         }
         let leaf_is_dir = p.ends_with('/');
-        p = p.trim_end_matches('/').to_string();
+        p = p.trim_end_matches('/');
         if p.is_empty() {
             continue;
         }
-        let parts: Vec<&str> = p.split('/').collect();
+        let mut parts = p.split('/').peekable();
 
         let leaf_state = match it.kind {
             ChangeKind::NewFile | ChangeKind::NewDir => "added",
             ChangeKind::RemovedFile | ChangeKind::RemovedDir => "removed",
             _ => "modified",
-        }
-        .to_string();
+        };
 
         let mut node = &mut root;
-        for (idx, part) in parts.iter().enumerate() {
-            let is_leaf = idx == parts.len() - 1;
+        while let Some(part) = parts.next() {
+            let is_leaf = parts.peek().is_none();
             node = node
                 .children
-                .entry((*part).to_string())
+                .entry(part.to_string())
                 .or_insert_with(|| TreeNode {
                     children: FxHashMap::default(),
                     state: None,
@@ -62,23 +62,23 @@ pub(crate) fn build_change_tree(items: &[ChangeItem]) -> TreeNode {
                 if it.kind == ChangeKind::NewDir {
                     node.explicit_added_dir = true;
                 }
-                match leaf_state.as_str() {
+                match leaf_state {
                     "added" => {
                         if node.state.is_none() {
-                            node.state = Some("added".to_string());
+                            node.state = Some("added");
                         }
                     }
-                    "removed" => node.state = Some("removed".to_string()),
+                    "removed" => node.state = Some("removed"),
                     _ => {
-                        if node.state.as_deref() != Some("added") {
-                            node.state = Some("modified".to_string());
+                        if node.state != Some("added") {
+                            node.state = Some("modified");
                         }
                     }
                 }
             } else {
                 node.is_dir = true;
-                if node.state.as_deref() != Some("added") {
-                    node.state = Some("modified".to_string());
+                if node.state != Some("added") {
+                    node.state = Some("modified");
                 }
             }
         }
@@ -92,15 +92,12 @@ pub(crate) fn build_change_tree(items: &[ChangeItem]) -> TreeNode {
             let all_children_added = node
                 .children
                 .values()
-                .all(|child| child.state.as_deref() == Some("added"));
-            node.state = Some(
-                if all_children_added {
-                    "added"
-                } else {
-                    "modified"
-                }
-                .to_string(),
-            );
+                .all(|child| child.state == Some("added"));
+            node.state = Some(if all_children_added {
+                "added"
+            } else {
+                "modified"
+            });
         }
     }
 
@@ -109,11 +106,68 @@ pub(crate) fn build_change_tree(items: &[ChangeItem]) -> TreeNode {
 }
 
 #[derive(Clone)]
+enum PreviewName<'a> {
+    Borrowed(&'a str),
+    Shared(Arc<str>),
+}
+
+impl PreviewName<'_> {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(name) => name,
+            Self::Shared(name) => name,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct LevelEntry<'a> {
-    name: String,
-    state: String,
+    name: PreviewName<'a>,
+    state: &'a str,
     is_dir: bool,
     node: Option<&'a TreeNode>,
+}
+
+type DirectoryRows = Arc<[(Arc<str>, bool)]>;
+type PreparedLevel<'a> = Arc<(Vec<LevelEntry<'a>>, HiddenStateCounts)>;
+
+#[derive(Default)]
+pub(crate) struct PreviewCache<'a> {
+    directories: HashMap<PathBuf, DirectoryRows>,
+    levels: HashMap<PathBuf, PreparedLevel<'a>>,
+    configuration: Option<([usize; 6], bool, usize)>,
+    retain_prepared_levels: bool,
+}
+
+impl PreviewCache<'_> {
+    pub(crate) fn for_depth_retries(may_retry: bool) -> Self {
+        Self {
+            retain_prepared_levels: may_retry,
+            ..Self::default()
+        }
+    }
+
+    fn directory_rows(&mut self, directory: &Path) -> DirectoryRows {
+        Arc::clone(
+            self.directories
+                .entry(directory.to_path_buf())
+                .or_insert_with(|| {
+                    let mut rows = Vec::new();
+                    if directory.is_dir() {
+                        if let Ok(entries) = fs::read_dir(directory) {
+                            for entry in entries.flatten() {
+                                let name: Arc<str> =
+                                    entry.file_name().to_string_lossy().as_ref().into();
+                                let is_dir =
+                                    entry.file_type().map(|ty| ty.is_dir()).unwrap_or(false);
+                                rows.push((name, is_dir));
+                            }
+                        }
+                    }
+                    rows.into()
+                }),
+        )
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -182,67 +236,54 @@ pub(crate) fn state_sort_priority(state: &str) -> u8 {
 pub(crate) fn collect_level_entries<'a>(
     abs_dir: &Path,
     node: Option<&'a TreeNode>,
-    extra: &HashMap<String, String>,
-    source_display_paths: &HashSet<String>,
+    extra: &HashMap<&'a str, &'static str>,
+    source_display_paths: &'a HashSet<String>,
     rel_prefix: &str,
-    dir_cache: &mut HashMap<PathBuf, Vec<(String, bool)>>,
+    dir_cache: &mut PreviewCache<'a>,
 ) -> Vec<LevelEntry<'a>> {
-    let existing = dir_cache.entry(abs_dir.to_path_buf()).or_insert_with(|| {
-        if !abs_dir.is_dir() {
-            return Vec::new();
-        }
-        let mut rows: Vec<(String, bool)> = Vec::new();
-        if let Ok(rd) = fs::read_dir(abs_dir) {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                rows.push((name, is_dir));
-            }
-        }
-        rows
-    });
-    let mut all: Vec<String> = Vec::with_capacity(existing.len());
-    let mut existing_is_dir: HashMap<String, bool> = HashMap::new();
-    let mut seen: HashSet<String> = HashSet::with_capacity(existing.len());
+    let existing = dir_cache.directory_rows(abs_dir);
+    let mut all = Vec::with_capacity(existing.len());
+    let mut existing_is_dir: HashMap<&str, bool> = HashMap::new();
+    let mut seen: HashSet<&str> = HashSet::with_capacity(existing.len());
     for (name, is_dir) in existing.iter() {
-        seen.insert(name.clone());
-        all.push(name.clone());
-        existing_is_dir.insert(name.clone(), *is_dir);
+        seen.insert(name.as_ref());
+        all.push(PreviewName::Shared(Arc::clone(name)));
+        existing_is_dir.insert(name.as_ref(), *is_dir);
     }
 
     if let Some(n) = node {
         for k in n.children.keys() {
-            if seen.insert(k.clone()) {
-                all.push(k.clone());
+            if seen.insert(k.as_str()) {
+                all.push(PreviewName::Borrowed(k));
             }
         }
     }
     for name in extra.keys() {
-        if seen.insert(name.clone()) {
-            all.push(name.clone());
+        if seen.insert(name) {
+            all.push(PreviewName::Borrowed(name));
         }
     }
 
     let mut out = Vec::new();
     for name in all {
-        let child = node.and_then(|n| n.children.get(&name));
-        let mut state = extra.get(&name).cloned();
+        let child = node.and_then(|n| n.children.get(name.as_str()));
+        let mut state = extra.get(name.as_str()).copied();
         if state.is_none() {
-            state = child.and_then(|c| c.state.clone());
+            state = child.and_then(|c| c.state);
         }
-        let mut state = state.unwrap_or_else(|| "unchanged".to_string());
+        let mut state = state.unwrap_or("unchanged");
         if state == "unchanged" && !source_display_paths.is_empty() {
-            let rel = join_rel(rel_prefix, &name);
+            let rel = join_rel(rel_prefix, name.as_str());
             state = if source_display_paths.contains(rel.as_str()) {
-                "identical".to_string()
+                "identical"
             } else {
-                "uncollided".to_string()
+                "uncollided"
             };
         }
-        let full = abs_dir.join(&name);
+        let full = abs_dir.join(name.as_str());
         let is_dir = child
             .map(|c| c.is_dir)
-            .or_else(|| existing_is_dir.get(&name).copied())
+            .or_else(|| existing_is_dir.get(name.as_str()).copied())
             .unwrap_or_else(|| full.is_dir());
         out.push(LevelEntry {
             name,
@@ -259,24 +300,18 @@ pub(crate) fn select_level_entries<'a>(
     max_entries: usize,
     include_unchanged: bool,
 ) -> (Vec<LevelEntry<'a>>, HiddenStateCounts) {
-    let mut ordered: Vec<LevelEntry> = if include_unchanged {
-        entries.to_vec()
+    let mut ordered: Vec<&LevelEntry> = if include_unchanged {
+        entries.iter().collect()
     } else {
         entries
             .iter()
-            .filter(|e| {
-                matches!(
-                    e.state.as_str(),
-                    "added" | "modified" | "replaced" | "removed"
-                )
-            })
-            .cloned()
+            .filter(|e| matches!(e.state, "added" | "modified" | "replaced" | "removed"))
             .collect()
     };
-    let compare_entries = |a: &LevelEntry<'a>, b: &LevelEntry<'a>| {
-        let pa = state_sort_priority(a.state.as_str());
-        let pb = state_sort_priority(b.state.as_str());
-        pa.cmp(&pb).then(a.name.cmp(&b.name))
+    let compare_entries = |a: &&LevelEntry<'a>, b: &&LevelEntry<'a>| {
+        let pa = state_sort_priority(a.state);
+        let pb = state_sort_priority(b.state);
+        pa.cmp(&pb).then(a.name.as_str().cmp(b.name.as_str()))
     };
 
     if ordered.len() > max_entries {
@@ -284,7 +319,7 @@ pub(crate) fn select_level_entries<'a>(
         ordered.truncate(max_entries);
     }
     ordered.sort_unstable_by(compare_entries);
-    let selected = ordered;
+    let selected: Vec<LevelEntry<'a>> = ordered.into_iter().cloned().collect();
     let selected_names: HashSet<&str> = selected.iter().map(|e| e.name.as_str()).collect();
 
     let mut hidden = HiddenStateCounts::default();
@@ -293,7 +328,7 @@ pub(crate) fn select_level_entries<'a>(
         if selected_names.contains(e.name.as_str()) {
             continue;
         }
-        match e.state.as_str() {
+        match e.state {
             "added" => hidden.new_count += 1,
             "removed" => hidden.deleted_count += 1,
             "identical" => hidden.identical_count += 1,
@@ -306,7 +341,7 @@ pub(crate) fn select_level_entries<'a>(
 }
 
 pub(crate) fn format_entry(entry: &LevelEntry, row_kind: Option<&str>) -> String {
-    let name = fsx::terminal::escape_terminal_text(&entry.name);
+    let name = fsx::terminal::escape_terminal_text(entry.name.as_str());
     let suffix = if entry.is_dir { "/" } else { "" };
     if row_kind == Some("replaced_old") {
         return format!("{FAIL}{}{} (old){ENDC}", name, suffix);
@@ -314,7 +349,7 @@ pub(crate) fn format_entry(entry: &LevelEntry, row_kind: Option<&str>) -> String
     if row_kind == Some("replaced_new") {
         return format!("{OKGREEN}{}{} (new){ENDC}", name, suffix);
     }
-    match entry.state.as_str() {
+    match entry.state {
         "removed" => format!("{FAIL}{}{} (removed){ENDC}", name, suffix),
         "added" => format!("{OKGREEN}{}{}{ENDC}", name, suffix),
         "modified" => format!("{WARNING}{}{}{ENDC}", name, suffix),
@@ -324,41 +359,68 @@ pub(crate) fn format_entry(entry: &LevelEntry, row_kind: Option<&str>) -> String
     }
 }
 
-pub(crate) fn render_showall_level(
+pub(crate) fn render_showall_level<'a>(
     abs_dir: &Path,
-    node: Option<&TreeNode>,
+    node: Option<&'a TreeNode>,
     prefix: &str,
-    extras: &HashMap<String, String>,
-    source_display_paths: &HashSet<String>,
+    extras: &HashMap<&'a str, &'static str>,
+    source_display_paths: &'a HashSet<String>,
     rel_prefix: &str,
     include_unchanged: bool,
     depth: usize,
     max_depth: usize,
     trunc: usize,
-    dir_cache: &mut HashMap<PathBuf, Vec<(String, bool)>>,
+    dir_cache: &mut PreviewCache<'a>,
     out: &mut String,
     max_lines: Option<usize>,
     line_count: &mut usize,
 ) -> bool {
-    let entries = collect_level_entries(
-        abs_dir,
-        node,
-        extras,
-        source_display_paths,
-        rel_prefix,
-        dir_cache,
-    );
-    let (selected, hidden) = select_level_entries(&entries, trunc, include_unchanged);
+    enum PreparedRows<'a> {
+        Owned((Vec<LevelEntry<'a>>, HiddenStateCounts)),
+        Cached(PreparedLevel<'a>),
+    }
 
-    enum Unit<'a> {
-        Entry(LevelEntry<'a>, Option<&'static str>),
+    let cached = if dir_cache.retain_prepared_levels {
+        dir_cache.levels.get(abs_dir).map(Arc::clone)
+    } else {
+        None
+    };
+    let prepared = if let Some(prepared) = cached {
+        PreparedRows::Cached(prepared)
+    } else {
+        let entries = collect_level_entries(
+            abs_dir,
+            node,
+            extras,
+            source_display_paths,
+            rel_prefix,
+            dir_cache,
+        );
+        let selected = select_level_entries(&entries, trunc, include_unchanged);
+        if dir_cache.retain_prepared_levels {
+            let prepared = Arc::new(selected);
+            dir_cache
+                .levels
+                .insert(abs_dir.to_path_buf(), Arc::clone(&prepared));
+            PreparedRows::Cached(prepared)
+        } else {
+            PreparedRows::Owned(selected)
+        }
+    };
+    let (selected, hidden) = match &prepared {
+        PreparedRows::Owned(rows) => rows,
+        PreparedRows::Cached(rows) => rows.as_ref(),
+    };
+
+    enum Unit<'entry, 'tree> {
+        Entry(&'entry LevelEntry<'tree>, Option<&'static str>),
         Summary(HiddenStateCounts),
     }
 
     let mut units: Vec<Unit> = Vec::new();
     for entry in selected {
         if entry.state == "replaced" {
-            units.push(Unit::Entry(entry.clone(), Some("replaced_old")));
+            units.push(Unit::Entry(entry, Some("replaced_old")));
             units.push(Unit::Entry(entry, Some("replaced_new")));
         } else {
             units.push(Unit::Entry(entry, None));
@@ -366,7 +428,7 @@ pub(crate) fn render_showall_level(
     }
 
     if hidden.total() > 0 {
-        units.push(Unit::Summary(hidden));
+        units.push(Unit::Summary(*hidden));
     }
 
     for (idx, unit) in units.iter().enumerate() {
@@ -402,10 +464,10 @@ pub(crate) fn render_showall_level(
                     && entry.state != "removed";
                 if should_expand {
                     let child_prefix = format!("{prefix}{}", if last { "    " } else { "│   " });
-                    let child_rel = join_rel(rel_prefix, &entry.name);
-                    let empty: HashMap<String, String> = HashMap::new();
+                    let child_rel = join_rel(rel_prefix, entry.name.as_str());
+                    let empty = HashMap::new();
                     if !render_showall_level(
-                        &abs_dir.join(&entry.name),
+                        &abs_dir.join(entry.name.as_str()),
                         entry.node,
                         &child_prefix,
                         &empty,
@@ -429,34 +491,50 @@ pub(crate) fn render_showall_level(
     true
 }
 
-pub(crate) fn render_showall_tree_to_string_with_cache(
+pub(crate) fn render_showall_tree_to_string_with_cache<'a>(
     preview_root: &Path,
-    tree: &TreeNode,
-    source_display_paths: &HashSet<String>,
+    tree: &'a TreeNode,
+    source_display_paths: &'a HashSet<String>,
     include_unchanged: bool,
-    extra_added: &HashSet<String>,
-    extra_modified: &HashSet<String>,
-    extra_replaced: &HashSet<String>,
-    extra_removed: &HashSet<String>,
+    extra_added: &'a HashSet<String>,
+    extra_modified: &'a HashSet<String>,
+    extra_replaced: &'a HashSet<String>,
+    extra_removed: &'a HashSet<String>,
     max_depth: usize,
     trunc: usize,
     max_lines: Option<usize>,
-    dir_cache: &mut HashMap<PathBuf, Vec<(String, bool)>>,
+    dir_cache: &mut PreviewCache<'a>,
 ) -> Option<String> {
-    let mut root_extra: HashMap<String, String> = HashMap::new();
+    let configuration = (
+        [
+            tree as *const _ as usize,
+            source_display_paths as *const _ as usize,
+            extra_added as *const _ as usize,
+            extra_modified as *const _ as usize,
+            extra_replaced as *const _ as usize,
+            extra_removed as *const _ as usize,
+        ],
+        include_unchanged,
+        trunc,
+    );
+    if dir_cache.configuration != Some(configuration) {
+        dir_cache.levels.clear();
+        dir_cache.configuration = Some(configuration);
+    }
+    let mut root_extra: HashMap<&str, &'static str> = HashMap::new();
     for n in extra_added {
-        root_extra.insert(n.clone(), "added".to_string());
+        root_extra.insert(n.as_str(), "added");
     }
     for n in extra_modified {
-        if root_extra.get(n).map(|s| s.as_str()) != Some("added") {
-            root_extra.insert(n.clone(), "modified".to_string());
+        if root_extra.get(n.as_str()).copied() != Some("added") {
+            root_extra.insert(n.as_str(), "modified");
         }
     }
     for n in extra_replaced {
-        root_extra.insert(n.clone(), "replaced".to_string());
+        root_extra.insert(n.as_str(), "replaced");
     }
     for n in extra_removed {
-        root_extra.insert(n.clone(), "removed".to_string());
+        root_extra.insert(n.as_str(), "removed");
     }
 
     let mut out = String::new();
@@ -485,7 +563,7 @@ pub(crate) fn render_showall_tree_to_string_with_cache(
 
 pub(crate) struct TopPreviewData {
     root: PathBuf,
-    top_states: HashMap<String, String>,
+    top_states: HashMap<String, &'static str>,
     top_is_dir: HashMap<String, bool>,
     unchanged_identical: usize,
     unchanged_uncollided: usize,
@@ -500,29 +578,15 @@ fn collect_top_level_preview_with_cache(
     extra_modified: &HashSet<String>,
     extra_replaced: &HashSet<String>,
     extra_removed: &HashSet<String>,
-    dir_cache: Option<&mut HashMap<PathBuf, Vec<(String, bool)>>>,
+    dir_cache: Option<&mut PreviewCache<'_>>,
 ) -> TopPreviewData {
     let root = preview_root.to_path_buf();
 
     let mut existing_entries: HashSet<String> = HashSet::new();
     if let Some(cache) = dir_cache {
-        let entries = cache.entry(root.clone()).or_insert_with(|| {
-            if !root.is_dir() {
-                return Vec::new();
-            }
-            fs::read_dir(&root)
-                .into_iter()
-                .flatten()
-                .filter_map(Result::ok)
-                .map(|entry| {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    let is_dir = entry.file_type().map(|ty| ty.is_dir()).unwrap_or(false);
-                    (name, is_dir)
-                })
-                .collect()
-        });
+        let entries = cache.directory_rows(&root);
         for (name, _) in entries.iter() {
-            existing_entries.insert(name.clone());
+            existing_entries.insert(name.to_string());
         }
     } else if root.is_dir() {
         if let Ok(rd) = fs::read_dir(&root) {
@@ -532,18 +596,18 @@ fn collect_top_level_preview_with_cache(
         }
     }
 
-    let mut top_states: HashMap<String, String> = HashMap::new();
+    let mut top_states: HashMap<String, &'static str> = HashMap::new();
     let mut top_is_dir: HashMap<String, bool> = HashMap::new();
     let mut unchanged_identical = 0usize;
     let mut unchanged_uncollided = 0usize;
 
     for it in preview_items {
-        let mut item = it.rel.trim().trim_start_matches("./").to_string();
+        let mut item = it.rel.trim().trim_start_matches("./");
         if item.is_empty() {
             continue;
         }
         let is_dir = item.ends_with('/');
-        item = item.trim_end_matches('/').to_string();
+        item = item.trim_end_matches('/');
         if item.is_empty() {
             continue;
         }
@@ -562,52 +626,49 @@ fn collect_top_level_preview_with_cache(
             ChangeKind::NewFile | ChangeKind::NewDir => "added",
             ChangeKind::RemovedFile | ChangeKind::RemovedDir => "removed",
             _ => "modified",
-        }
-        .to_string();
+        };
 
-        let prev = top_states.get(&top).cloned();
-        if prev.as_deref() == Some("added") {
+        let prev = top_states.get(&top).copied();
+        if prev == Some("added") {
             continue;
         }
         if state == "added" || prev.is_none() {
             top_states.insert(top, state);
         } else {
-            top_states.insert(top, "modified".to_string());
+            top_states.insert(top, "modified");
         }
     }
 
     for n in extra_added {
-        top_states.insert(n.clone(), "added".to_string());
+        top_states.insert(n.clone(), "added");
     }
     for n in extra_modified {
-        if top_states.get(n).map(|s| s.as_str()) != Some("added") {
-            top_states.insert(n.clone(), "modified".to_string());
+        if top_states.get(n).copied() != Some("added") {
+            top_states.insert(n.clone(), "modified");
         }
     }
     for n in extra_replaced {
-        top_states.insert(n.clone(), "replaced".to_string());
+        top_states.insert(n.clone(), "replaced");
     }
     for n in extra_removed {
-        top_states.insert(n.clone(), "removed".to_string());
+        top_states.insert(n.clone(), "removed");
     }
 
-    for name in top_states.clone().keys() {
-        if top_states.get(name).map(|s| s.as_str()) == Some("added")
-            && existing_entries.contains(name)
-        {
-            top_states.insert(name.clone(), "modified".to_string());
+    for (name, state) in &mut top_states {
+        if *state == "added" && existing_entries.contains(name) {
+            *state = "modified";
         }
     }
 
     if include_unchanged {
-        for name in &existing_entries {
-            if top_states.contains_key(name) {
+        for name in existing_entries {
+            if top_states.contains_key(&name) {
                 continue;
             }
             if source_top_entries.contains(name.as_str()) {
-                top_states.insert(name.clone(), "identical".to_string());
+                top_states.insert(name, "identical");
             } else {
-                top_states.insert(name.clone(), "uncollided".to_string());
+                top_states.insert(name, "uncollided");
             }
         }
     } else {
@@ -693,7 +754,7 @@ pub(crate) fn render_changed_top_preview_to_string_with_cache(
     extra_replaced: &HashSet<String>,
     extra_removed: &HashSet<String>,
     max_top_entries: usize,
-    mut dir_cache: Option<&mut HashMap<PathBuf, Vec<(String, bool)>>>,
+    mut dir_cache: Option<&mut PreviewCache<'_>>,
 ) -> String {
     let d = collect_top_level_preview_with_cache(
         preview_root,
@@ -707,11 +768,11 @@ pub(crate) fn render_changed_top_preview_to_string_with_cache(
         dir_cache.take(),
     );
 
-    let mut visible_ordered_names: Vec<(&String, &String)> = d.top_states.iter().collect();
-    let compare_top = |(name_a, state_a): &(&String, &String),
-                       (name_b, state_b): &(&String, &String)| {
-        state_sort_priority(state_a.as_str())
-            .cmp(&state_sort_priority(state_b.as_str()))
+    let mut visible_ordered_names: Vec<(&String, &&str)> = d.top_states.iter().collect();
+    let compare_top = |(name_a, state_a): &(&String, &&str),
+                       (name_b, state_b): &(&String, &&str)| {
+        state_sort_priority(state_a)
+            .cmp(&state_sort_priority(state_b))
             .then(name_a.cmp(name_b))
     };
     if visible_ordered_names.len() > max_top_entries {
@@ -736,7 +797,7 @@ pub(crate) fn render_changed_top_preview_to_string_with_cache(
         if visible_set.contains(name.as_str()) {
             continue;
         }
-        match state.as_str() {
+        match *state {
             "added" => hidden_new += 1,
             "removed" => hidden_removed += 1,
             "identical" => hidden_identical += 1,
@@ -769,11 +830,7 @@ pub(crate) fn render_changed_top_preview_to_string_with_cache(
                 .get(&name)
                 .copied()
                 .unwrap_or_else(|| full.is_dir());
-            let state = d
-                .top_states
-                .get(&name)
-                .cloned()
-                .unwrap_or_else(|| "modified".to_string());
+            let state = d.top_states.get(&name).copied().unwrap_or("modified");
             if state == "replaced" {
                 rows.push(("replaced_old".to_string(), name.clone(), is_dir));
                 rows.push(("replaced_new".to_string(), name.clone(), is_dir));
@@ -786,11 +843,7 @@ pub(crate) fn render_changed_top_preview_to_string_with_cache(
             let last = idx + 1 == rows.len();
             let branch = if last { "└── " } else { "├── " };
             let suffix = if *is_dir { "/" } else { "" };
-            let state = d
-                .top_states
-                .get(name)
-                .map(|s| s.as_str())
-                .unwrap_or("modified");
+            let state = d.top_states.get(name).copied().unwrap_or("modified");
             let (color, label) = if kind == "replaced_old" {
                 (FAIL, " (old)")
             } else if kind == "replaced_new" {
@@ -857,7 +910,7 @@ pub(crate) fn print_changed_top_preview_with_cache(
     extra_replaced: &HashSet<String>,
     extra_removed: &HashSet<String>,
     max_top_entries: usize,
-    dir_cache: Option<&mut HashMap<PathBuf, Vec<(String, bool)>>>,
+    dir_cache: Option<&mut PreviewCache<'_>>,
 ) {
     let out = render_changed_top_preview_to_string_with_cache(
         preview_root,
@@ -925,6 +978,354 @@ mod tests {
     }
 
     #[test]
+    fn single_depth_preview_owns_rows_and_keeps_its_directory_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("same"), b"same").unwrap();
+        let tree = build_change_tree(&[change(ChangeKind::NewFile, "new")]);
+        let source = HashSet::from(["same".into()]);
+        let empty = HashSet::new();
+        let mut cache = PreviewCache::default();
+        let expected = format!("├── {OKGREEN}new{ENDC}\n└── {LIGHT_TEAL}same{ENDC}\n");
+        for iteration in 0..2 {
+            if iteration == 1 {
+                fs::write(root.path().join("later"), b"later").unwrap();
+            }
+            let rendered = render_showall_tree_to_string_with_cache(
+                root.path(),
+                &tree,
+                &source,
+                true,
+                &empty,
+                &empty,
+                &empty,
+                &empty,
+                1,
+                10,
+                Some(25),
+                &mut cache,
+            )
+            .unwrap();
+            assert_eq!(rendered, expected);
+            assert!(cache.levels.is_empty());
+            let snapshot = cache.directories.get(root.path()).unwrap();
+            assert_eq!(snapshot.len(), 1);
+            assert_eq!(snapshot[0].0.as_ref(), "same");
+        }
+    }
+
+    #[test]
+    fn owned_and_cached_previews_match_across_depths_selection_and_line_limits() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["same", "other", "changed", "replaced", "gone"] {
+            fs::write(root.path().join(name), b"existing").unwrap();
+        }
+        fs::create_dir(root.path().join("branch")).unwrap();
+        let tree = build_change_tree(&[
+            change(ChangeKind::ModFile, "changed"),
+            change(ChangeKind::NewDir, "branch/"),
+            change(ChangeKind::NewFile, "branch/leaf"),
+        ]);
+        let source = HashSet::from(["same".into()]);
+        let empty = HashSet::new();
+        let replaced = HashSet::from(["replaced".into()]);
+        let removed = HashSet::from(["gone".into()]);
+        for include_unchanged in [false, true] {
+            for trunc in [1, 10] {
+                for max_lines in [None, Some(25), Some(2)] {
+                    let mut owned = PreviewCache::for_depth_retries(false);
+                    let mut cached = PreviewCache::for_depth_retries(true);
+                    for depth in [1, 2] {
+                        let render = |cache| {
+                            render_showall_tree_to_string_with_cache(
+                                root.path(),
+                                &tree,
+                                &source,
+                                include_unchanged,
+                                &empty,
+                                &empty,
+                                &replaced,
+                                &removed,
+                                depth,
+                                trunc,
+                                max_lines,
+                                cache,
+                            )
+                        };
+                        assert_eq!(render(&mut owned), render(&mut cached));
+                        assert!(owned.levels.is_empty());
+                        assert!(owned.directories.contains_key(root.path()));
+                        assert!(cached.levels.contains_key(root.path()));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_preview_preserves_exact_rows_and_reuses_selection_across_depths() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["same", "other", "changed", "replaced", "gone"] {
+            fs::write(root.path().join(name), b"old").unwrap();
+        }
+        fs::create_dir(root.path().join("branch")).unwrap();
+        let tree = build_change_tree(&[
+            change(ChangeKind::NewFile, "add"),
+            change(ChangeKind::ModFile, "changed"),
+            change(ChangeKind::NewDir, "branch/"),
+            change(ChangeKind::NewFile, "branch/leaf"),
+        ]);
+        let source_paths = HashSet::from(["same".into()]);
+        let empty = HashSet::new();
+        let replaced = HashSet::from(["replaced".into()]);
+        let removed = HashSet::from(["gone".into()]);
+        let mut cache = PreviewCache::for_depth_retries(true);
+        let expected_top = format!(
+            "├── {WARNING}changed{ENDC}\n├── {FAIL}replaced (old){ENDC}\n\
+             ├── {OKGREEN}replaced (new){ENDC}\n├── {OKGREEN}add{ENDC}\n\
+             ├── {OKGREEN}branch/{ENDC}\n├── {FAIL}gone (removed){ENDC}\n\
+             ├── {LIGHT_TEAL}same{ENDC}\n└── {WHITE}other{ENDC}\n"
+        );
+        let top = render_showall_tree_to_string_with_cache(
+            root.path(),
+            &tree,
+            &source_paths,
+            true,
+            &empty,
+            &empty,
+            &replaced,
+            &removed,
+            1,
+            10,
+            Some(25),
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!(top, expected_top);
+        let prepared_top = Arc::clone(cache.levels.get(root.path()).unwrap());
+        let expected_deeper = expected_top.replace(
+            &format!("├── {OKGREEN}branch/{ENDC}\n"),
+            &format!("├── {OKGREEN}branch/{ENDC}\n│   └── {OKGREEN}leaf{ENDC}\n"),
+        );
+        let deeper = render_showall_tree_to_string_with_cache(
+            root.path(),
+            &tree,
+            &source_paths,
+            true,
+            &empty,
+            &empty,
+            &replaced,
+            &removed,
+            2,
+            10,
+            Some(25),
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!(deeper, expected_deeper);
+        assert!(Arc::ptr_eq(
+            &prepared_top,
+            cache.levels.get(root.path()).unwrap()
+        ));
+        assert!(render_showall_tree_to_string_with_cache(
+            root.path(),
+            &tree,
+            &source_paths,
+            true,
+            &empty,
+            &empty,
+            &replaced,
+            &removed,
+            2,
+            10,
+            Some(8),
+            &mut cache,
+        )
+        .is_none());
+        let mut fresh_cache = PreviewCache::for_depth_retries(true);
+        assert_eq!(
+            render_showall_tree_to_string_with_cache(
+                root.path(),
+                &tree,
+                &source_paths,
+                true,
+                &empty,
+                &empty,
+                &replaced,
+                &removed,
+                2,
+                10,
+                Some(25),
+                &mut fresh_cache,
+            )
+            .unwrap(),
+            expected_deeper
+        );
+    }
+
+    #[test]
+    fn prepared_preview_keeps_top_k_order_hidden_counts_and_borrowed_names() {
+        let root = tempfile::tempdir().unwrap();
+        let items: Vec<_> = (0..1000)
+            .rev()
+            .map(|index| change(ChangeKind::ModFile, &format!("entry-{index:04}")))
+            .collect();
+        let tree = build_change_tree(&items);
+        let empty = HashSet::new();
+        let mut cache = PreviewCache::for_depth_retries(true);
+        let rendered = render_showall_tree_to_string_with_cache(
+            root.path(),
+            &tree,
+            &empty,
+            false,
+            &empty,
+            &empty,
+            &empty,
+            &empty,
+            1,
+            2,
+            None,
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!(
+            rendered,
+            format!(
+                "├── {WARNING}entry-0000{ENDC}\n├── {WARNING}entry-0001{ENDC}\n\
+             └── ... and 998 more modified\n"
+            )
+        );
+        let prepared = cache.levels.get(root.path()).unwrap();
+        assert_eq!(prepared.0.len(), 2);
+        assert!(prepared
+            .0
+            .iter()
+            .all(|entry| matches!(entry.name, PreviewName::Borrowed(_))));
+        let wider = render_showall_tree_to_string_with_cache(
+            root.path(),
+            &tree,
+            &empty,
+            false,
+            &empty,
+            &empty,
+            &empty,
+            &empty,
+            1,
+            3,
+            None,
+            &mut cache,
+        )
+        .unwrap();
+        assert!(wider.contains(&format!("├── {WARNING}entry-0002{ENDC}\n")));
+        assert!(wider.ends_with("└── ... and 997 more modified\n"));
+    }
+
+    #[test]
+    fn prepared_preview_shares_cached_disk_names_and_keeps_hidden_state_summary() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("same"), b"same").unwrap();
+        fs::write(root.path().join("other"), b"other").unwrap();
+        let tree = build_change_tree(&[change(ChangeKind::NewFile, "new")]);
+        let source = HashSet::from(["same".into()]);
+        let empty = HashSet::new();
+        let mut cache = PreviewCache::for_depth_retries(true);
+        let rendered = render_showall_tree_to_string_with_cache(
+            root.path(),
+            &tree,
+            &source,
+            false,
+            &empty,
+            &empty,
+            &empty,
+            &empty,
+            1,
+            10,
+            None,
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!(
+            rendered,
+            format!("├── {OKGREEN}new{ENDC}\n└── ... and 2 more identical/uncollided\n")
+        );
+        let rendered_all = render_showall_tree_to_string_with_cache(
+            root.path(),
+            &tree,
+            &source,
+            true,
+            &empty,
+            &empty,
+            &empty,
+            &empty,
+            1,
+            10,
+            None,
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!(
+            rendered_all,
+            format!("├── {OKGREEN}new{ENDC}\n├── {LIGHT_TEAL}same{ENDC}\n└── {WHITE}other{ENDC}\n")
+        );
+        let prepared = cache.levels.get(root.path()).unwrap();
+        let disk = cache.directories.get(root.path()).unwrap();
+        for entry in &prepared.0 {
+            if let PreviewName::Shared(name) = &entry.name {
+                let cached = disk
+                    .iter()
+                    .find(|(cached, _)| cached.as_ref() == name.as_ref())
+                    .unwrap();
+                assert!(Arc::ptr_eq(name, &cached.0));
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_top_preview_keeps_collision_colours_truncation_and_cache_byte_parity() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["new", "same", "other"] {
+            fs::write(root.path().join(name), b"existing").unwrap();
+        }
+        let items = [change(ChangeKind::NewFile, "new")];
+        let source = HashSet::from(["same".into()]);
+        let empty = HashSet::new();
+        let expected = format!(
+            "├── {WARNING}new{ENDC}\n└── {LIGHT_TEAL}same{ENDC}\n... and 1 more uncollided\n"
+        );
+        let mut cache = PreviewCache::default();
+        for cached in [false, true] {
+            let rendered = render_changed_top_preview_to_string_with_cache(
+                root.path(),
+                &items,
+                &source,
+                true,
+                &empty,
+                &empty,
+                &empty,
+                &empty,
+                2,
+                cached.then_some(&mut cache),
+            );
+            assert_eq!(rendered, expected);
+        }
+        let empty_selection = render_changed_top_preview_to_string_with_cache(
+            root.path(),
+            &items,
+            &source,
+            true,
+            &empty,
+            &empty,
+            &empty,
+            &empty,
+            0,
+            Some(&mut cache),
+        );
+        assert_eq!(
+            empty_selection,
+            "(no new additions)\n... and 1 more modified 1 more identical 1 more uncollided\n"
+        );
+    }
+
+    #[test]
     fn new_directory_with_new_children_stays_added() {
         let tree = build_change_tree(&[
             change(ChangeKind::NewDir, "lancedb/"),
@@ -933,16 +1334,14 @@ mod tests {
         ]);
 
         assert_eq!(
-            tree.children
-                .get("lancedb")
-                .and_then(|node| node.state.as_deref()),
+            tree.children.get("lancedb").and_then(|node| node.state),
             Some("added")
         );
         assert_eq!(
             tree.children
                 .get("lancedb")
                 .and_then(|node| node.children.get("collection.lance"))
-                .and_then(|node| node.state.as_deref()),
+                .and_then(|node| node.state),
             Some("added")
         );
     }
@@ -956,9 +1355,7 @@ mod tests {
         ]);
 
         assert_eq!(
-            tree.children
-                .get("lancedb")
-                .and_then(|node| node.state.as_deref()),
+            tree.children.get("lancedb").and_then(|node| node.state),
             Some("modified")
         );
     }

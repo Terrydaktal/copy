@@ -9,16 +9,16 @@ use crate::output::log;
 use crate::plan::existing_probe_path;
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-pub(crate) fn read_diskstats_bytes_for_keys(
+fn diskstats_bytes_for_keys(
+    raw: &str,
     src_keys: &[(u64, u64)],
     dst_keys: &[(u64, u64)],
-) -> io::Result<(Option<u64>, Option<u64>)> {
-    let raw = fs::read_to_string("/proc/diskstats")?;
+) -> (Option<u64>, Option<u64>) {
     let mut read_total = 0u64;
     let mut write_total = 0u64;
     let mut found_read = false;
@@ -60,10 +60,10 @@ pub(crate) fn read_diskstats_bytes_for_keys(
             write_total = write_total.saturating_add(sectors_written.saturating_mul(512));
         }
     }
-    Ok((
+    (
         found_read.then_some(read_total),
         found_write.then_some(write_total),
-    ))
+    )
 }
 
 pub(crate) fn mount_source_device_for_path(path: &Path) -> Option<PathBuf> {
@@ -317,6 +317,10 @@ pub(crate) fn prefer_hdd_scheduler_for_paths(paths: &[&Path], use_sudo: bool, mo
 pub(crate) fn read_proc_io_counters(pid: u32) -> Option<ProcIoCounters> {
     let path = format!("/proc/{pid}/io");
     let text = fs::read_to_string(path).ok()?;
+    parse_proc_io_counters(&text)
+}
+
+fn parse_proc_io_counters(text: &str) -> Option<ProcIoCounters> {
     let mut counters = ProcIoCounters::default();
     let mut saw_rchar = false;
     let mut saw_wchar = false;
@@ -356,7 +360,7 @@ pub(crate) fn read_proc_io_counters(pid: u32) -> Option<ProcIoCounters> {
 impl ProcessIoWindow {
     pub(crate) fn from_pid(pid: u32) -> Self {
         Self {
-            pid,
+            read_path: PathBuf::from(format!("/proc/{pid}/io")),
             ..Self::default()
         }
     }
@@ -364,7 +368,7 @@ impl ProcessIoWindow {
     pub(crate) fn sample(&mut self) -> TransferProgressRates {
         let mut rates = TransferProgressRates::default();
         let now = Instant::now();
-        let now_counters = read_proc_io_counters(self.pid);
+        let now_counters = self.current_totals();
         if let Some(prev_at) = self.last_at {
             let dt = now.duration_since(prev_at).as_secs_f64().max(1e-6);
             if let (Some(cur), Some(prev)) = (now_counters, self.last_counters) {
@@ -384,7 +388,12 @@ impl ProcessIoWindow {
     }
 
     pub(crate) fn current_totals(&self) -> Option<ProcIoCounters> {
-        read_proc_io_counters(self.pid)
+        let mut buffer = self
+            .read_buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        read_counter_text(&self.read_path, &mut buffer).ok()?;
+        parse_proc_io_counters(&buffer)
     }
 }
 
@@ -393,6 +402,7 @@ impl DeviceIoWindow {
         Self {
             src_keys: device_keys_for_path(src_path),
             dst_keys: device_keys_for_path(dst_path),
+            ..Self::default()
         }
     }
 
@@ -405,12 +415,29 @@ impl DeviceIoWindow {
             .as_deref()
             .map(device_keys_for_path)
             .unwrap_or_default();
-        Self { src_keys, dst_keys }
+        Self {
+            src_keys,
+            dst_keys,
+            ..Self::default()
+        }
     }
 
     pub(crate) fn current_totals(&self) -> (Option<u64>, Option<u64>) {
-        read_diskstats_bytes_for_keys(&self.src_keys, &self.dst_keys).unwrap_or((None, None))
+        let mut buffer = self
+            .read_buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if read_counter_text(Path::new("/proc/diskstats"), &mut buffer).is_err() {
+            return (None, None);
+        }
+        diskstats_bytes_for_keys(&buffer, &self.src_keys, &self.dst_keys)
     }
+}
+
+fn read_counter_text(path: &Path, buffer: &mut String) -> io::Result<()> {
+    buffer.clear();
+    fs::File::open(path)?.read_to_string(buffer)?;
+    Ok(())
 }
 
 pub(crate) fn counter_delta(start: Option<u64>, end: Option<u64>) -> Option<u64> {
@@ -442,5 +469,75 @@ pub(crate) fn device_io_deltas(
     DeviceIoDeltas {
         read_complete: counter_delta(start.0, end.0),
         write_complete: counter_delta(start.1, end.1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counter_scratch_reads_fresh_values_reuses_storage_and_drops_failed_data() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("io");
+        let text = "rchar: 10\nwchar: 20\nread_bytes: 30\nwrite_bytes: 40\n";
+        fs::write(&path, text).unwrap();
+        let window = ProcessIoWindow {
+            read_path: path.clone(),
+            ..ProcessIoWindow::default()
+        };
+        let first = window.current_totals().unwrap();
+        assert_eq!(
+            (
+                first.rchar,
+                first.wchar,
+                first.read_bytes,
+                first.write_bytes
+            ),
+            (10, 20, 30, 40)
+        );
+        let allocation = window.read_buffer.lock().unwrap().as_ptr();
+        fs::write(
+            &path,
+            "rchar: 11\nwchar: 21\nread_bytes: 31\nwrite_bytes: 41\n",
+        )
+        .unwrap();
+        let second = window.current_totals().unwrap();
+        assert_eq!(
+            (
+                second.rchar,
+                second.wchar,
+                second.read_bytes,
+                second.write_bytes
+            ),
+            (11, 21, 31, 41)
+        );
+        assert_eq!(window.read_buffer.lock().unwrap().as_ptr(), allocation);
+        fs::write(&path, "rchar: 12\n").unwrap();
+        assert!(window.current_totals().is_none());
+        fs::remove_file(&path).unwrap();
+        assert!(window.current_totals().is_none());
+        assert!(window.read_buffer.lock().unwrap().is_empty());
+        fs::write(&path, text).unwrap();
+        assert_eq!(window.current_totals().unwrap().rchar, 10);
+    }
+
+    #[test]
+    fn disk_counter_parser_preserves_missing_keys_same_device_and_malformed_rows() {
+        let text = "8 0 disk 1 0 3 0 2 0 5 0 0 0 0\n8 1 part 1 0 7 0 2 0 11 0 0 0 0\n";
+        assert_eq!(
+            diskstats_bytes_for_keys(text, &[(8, 0)], &[(8, 1)]),
+            (Some(3 * 512), Some(11 * 512))
+        );
+        assert_eq!(
+            diskstats_bytes_for_keys(text, &[(8, 0)], &[(8, 0)]),
+            (Some(3 * 512), Some(5 * 512))
+        );
+        assert_eq!(diskstats_bytes_for_keys(text, &[(9, 0)], &[]), (None, None));
+        assert_eq!(
+            diskstats_bytes_for_keys("8 0 disk missing\n", &[(8, 0)], &[(8, 0)]),
+            (None, None)
+        );
+        assert!(parse_proc_io_counters("rchar: invalid\n").is_none());
     }
 }

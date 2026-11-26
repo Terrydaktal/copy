@@ -16,8 +16,7 @@ use filetime::FileTime;
 use jwalk::WalkDir;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::HashSet;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -90,27 +89,29 @@ pub(crate) fn rel_matches_prefix(rel: &str, prefix: &str) -> bool {
             .unwrap_or(false)
 }
 
-pub(crate) fn destination_file_counts(
+/// Only direct children can collide with single-file source basenames. Nested
+/// files (even with the same name) still contribute to the recursive count.
+pub(crate) fn destination_uncollided_files(
     destination_root: &Path,
-    source_rel_files: &HashSet<String>,
-) -> (u64, u64) {
+    source_names: &FxHashSet<OsString>,
+) -> u64 {
     if !destination_root.is_dir() {
-        return (0, 0);
+        return 0;
     }
-    let idx = build_destination_index(destination_root);
-    let total = idx
-        .entries
-        .values()
-        .filter(|entry| entry.kind == DestinationKind::Regular)
-        .count() as u64;
-    let uncollided = idx
-        .entries
-        .iter()
-        .filter(|(identity_rel, entry)| {
-            entry.kind == DestinationKind::Regular && !source_rel_files.contains(*identity_rel)
+    WalkDir::new(destination_root)
+        .sort(false)
+        .skip_hidden(false)
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            entry.depth() > 0
+                && entry.file_type().is_file()
+                && (entry.depth() != 1 || !source_names.contains(entry.file_name()))
+                // Like the full index, do not count entries that vanished or
+                // whose metadata could not be read during enumeration.
+                && entry.metadata().or_else(|_| fs::symlink_metadata(entry.path())).is_ok()
         })
-        .count() as u64;
-    (total, uncollided)
+        .count() as u64
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1489,7 +1490,7 @@ pub(crate) fn pre_scan_file(
     collect_file_relation_breakdown: bool,
     replace_dest_symlink: bool,
     merge_collision_policy: MergeCollisionPolicy,
-    destination_index: Option<&DestinationIndex>,
+    count_uncollided: bool,
 ) -> PreScan {
     let mut out = PreScan::default();
     let src_lmd = match fs::symlink_metadata(src_mnt) {
@@ -1522,7 +1523,6 @@ pub(crate) fn pre_scan_file(
         return out;
     };
     let src_name_display = display_rel_path(Path::new(src_name));
-    let src_name_key = lossless_rel(Path::new(src_name));
 
     let (dst_file, display_rel) = match dst_obj_kind {
         DstObjKind::Dir | DstObjKind::DirExisting => {
@@ -1547,42 +1547,20 @@ pub(crate) fn pre_scan_file(
             }
         }),
     };
-    if let Some(root) = destination_root {
+    if let Some(root) = destination_root.filter(|_| count_uncollided) {
         if root.is_dir() {
-            let mut source_rel_files = HashSet::new();
-            let rel_key = dst_file
-                .strip_prefix(&root)
-                .map(lossless_rel)
-                .unwrap_or_default();
-            if !rel_key.is_empty() {
-                source_rel_files.insert(rel_key);
+            let mut names = FxHashSet::default();
+            if let Some(name) = dst_file.strip_prefix(&root).ok().and_then(Path::file_name) {
+                names.insert(name.to_os_string());
             }
             // For file-to-file moves within the same destination directory (rename case),
             // exclude the source filename from uncollided totals. It is part of the move
             // operation and should not be treated as unrelated destination-only content.
             let src_parent = src_mnt.parent().unwrap_or_else(|| Path::new("."));
             if realpath_allow_missing(src_parent) == realpath_allow_missing(&root) {
-                let src_rel = src_name_key.trim_end_matches('/').to_string();
-                if !src_rel.is_empty() {
-                    source_rel_files.insert(src_rel);
-                }
+                names.insert(src_name.to_os_string());
             }
-            let uncollided_by_scan = if let Some(index) = destination_index {
-                if !index.complete {
-                    out.scan_complete = false;
-                }
-                index
-                    .entries
-                    .iter()
-                    .filter(|(identity_rel, entry)| {
-                        entry.kind == DestinationKind::Regular
-                            && !source_rel_files.contains(*identity_rel)
-                    })
-                    .count() as u64
-            } else {
-                destination_file_counts(&root, &source_rel_files).1
-            };
-            out.uncollided_files = uncollided_by_scan;
+            out.uncollided_files = destination_uncollided_files(&root, &names);
         }
     }
 
@@ -1672,7 +1650,6 @@ pub(crate) fn pre_scan_file(
 mod tests {
     use super::*;
     use crate::domain::{DstObjKind, MergeCollisionPolicy};
-    use std::collections::HashSet;
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::PermissionsExt;
     use tempfile::tempdir;
@@ -1730,9 +1707,9 @@ mod tests {
         fs::write(&src, b"token\n").expect("write src");
         fs::write(dst_dir.join("other.json"), b"other\n").expect("write sibling");
 
-        let mut src_rel_files = HashSet::new();
-        src_rel_files.insert("personal2.json".to_string());
-        let (_total, uncollided) = destination_file_counts(&dst_dir, &src_rel_files);
+        let mut src_rel_files = FxHashSet::default();
+        src_rel_files.insert(OsString::from("personal2.json"));
+        let uncollided = destination_uncollided_files(&dst_dir, &src_rel_files);
         assert_eq!(uncollided, 1);
 
         let ps = pre_scan_file(
@@ -1743,7 +1720,7 @@ mod tests {
             false,
             false,
             MergeCollisionPolicy::default(),
-            None,
+            true,
         );
         assert_eq!(ps.uncollided_files, 1);
     }

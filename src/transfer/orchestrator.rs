@@ -10,7 +10,7 @@ use super::content::regular_file_contents_equal;
 use super::copy_engine::{
     copy_file_preserve_atomic_with_progress_buffer, copy_file_preserve_with_progress_buffer,
     copy_symlink, interrupted, preflight_source_file_reads, preserve_directory_times_tree,
-    remove_path_local_if_exists, verify_regular_file_pair,
+    remove_path_local_if_exists, verify_regular_file_pair_with_buffers, VerificationBuffers,
 };
 use super::journal::TransferJournal;
 use super::rsync::{run_rsync_transfer_sources, RsyncCollisionPolicy};
@@ -29,13 +29,13 @@ use crate::output::{
     TransferEtaEstimator,
 };
 use crate::plan::{
-    build_destination_index, can_fast_rename_same_fs, pre_scan_file, realpath_allow_missing,
-    resolve_destination_for_dir_path, resolve_source_path, to_real_path_os, DestinationKind,
+    can_fast_rename_same_fs, destination_uncollided_files, pre_scan_file, realpath_allow_missing,
+    resolve_destination_for_dir_path, resolve_source_path, to_real_path_os,
 };
 use crate::runtime::{
-    acquire_file_write_permit, configure_rayon_threads_for_media, dev_media_kind,
+    acquire_file_write_permit, batch_media_kind, configure_rayon_threads_for_media,
     inflight_max_bytes_for_media, option_u64_saturating_add, symlink_targets_equal,
-    transfer_media_kind, transfer_profile_key,
+    transfer_profile_key,
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
@@ -126,11 +126,15 @@ pub(crate) fn run_rust_file_batch(
         .then(|| process_window.current_totals())
         .flatten();
     let destination_text = destination.display().to_string();
-    let device_window = collect_telemetry
-        .then(|| DeviceIoWindow::from_transfer_paths(&destination_text, &destination_text));
+    let device_window = collect_telemetry.then(|| {
+        Arc::new(DeviceIoWindow::from_transfer_paths(
+            &destination_text,
+            &destination_text,
+        ))
+    });
     let device_start = device_window
         .as_ref()
-        .map(DeviceIoWindow::current_totals)
+        .map(|window| window.current_totals())
         .unwrap_or_default();
 
     let rates_shared = Arc::new(Mutex::new(TransferProgressRates::default()));
@@ -138,16 +142,13 @@ pub(crate) fn run_rust_file_batch(
     let done_for_ticker = Arc::clone(&done);
     let progress_for_ticker = Arc::clone(&eta_progress);
     let rates_for_ticker = Arc::clone(&rates_shared);
-    let destination_for_ticker = destination_text.clone();
+    let device_for_ticker = device_window.clone();
     let eta_workload_for_ticker = eta_workload.clone();
     let ticker = collect_telemetry.then(|| {
         thread::spawn(move || {
             let mut process = ProcessIoWindow::from_pid(std::process::id());
             let _ = process.sample();
-            let device = DeviceIoWindow::from_transfer_paths(
-                &destination_for_ticker,
-                &destination_for_ticker,
-            );
+            let device = device_for_ticker.expect("telemetry enabled");
             let mut previous_device = device_start;
             let mut previous_device_at = transfer_start;
             let mut previous_done = 0u64;
@@ -208,8 +209,8 @@ pub(crate) fn run_rust_file_batch(
 
     let cancelled = AtomicBool::new(false);
     let copy_result: Result<(), String> = items.par_iter().enumerate().try_for_each_init(
-        Vec::new,
-        |buffer, (item_index, (source, _, needs_copy))| {
+        || (Vec::new(), VerificationBuffers::default()),
+        |(buffer, verification), (item_index, (source, _, needs_copy))| {
             if cancelled.load(Ordering::Relaxed) {
                 return Err("transfer cancelled after another worker failed".to_string());
             }
@@ -241,7 +242,7 @@ pub(crate) fn run_rust_file_batch(
             }
             if !needs_copy {
                 if verify && source_meta.is_file() {
-                    verify_regular_file_pair(source, &target)
+                    verify_regular_file_pair_with_buffers(source, &target, verification)
                         .map_err(|err| format!("verify file '{}': {err}", source.display()))?;
                 }
                 return Ok(());
@@ -284,7 +285,7 @@ pub(crate) fn run_rust_file_batch(
             };
             copy_result.map_err(|err| format!("copy file '{}': {err}", source.display()))?;
             if verify {
-                verify_regular_file_pair(source, &target)
+                verify_regular_file_pair_with_buffers(source, &target, verification)
                     .map_err(|err| format!("verify file '{}': {err}", source.display()))?;
             }
             eta_progress.mark_file(size);
@@ -311,7 +312,7 @@ pub(crate) fn run_rust_file_batch(
     let process_delta = proc_io_deltas(process_start, process_end);
     let device_end = device_window
         .as_ref()
-        .map(DeviceIoWindow::current_totals)
+        .map(|window| window.current_totals())
         .unwrap_or_default();
     let device_delta = device_io_deltas(device_start, device_end);
     let mut rates = rates_shared.lock().map(|rates| *rates).unwrap_or_default();
@@ -481,9 +482,7 @@ fn run_multi_source_file_batch_inner(
     let mut display_change_preview: Vec<ChangeItem> = Vec::new();
     let mut source_top_entries: HashSet<String> = HashSet::new();
     let mut has_planned_changes = false;
-    let mut source_rel_files: HashSet<String> = HashSet::default();
     let mut file_relation_breakdown = FileRelationBreakdown::default();
-    let destination_index = build_destination_index(&dst_mnt);
 
     for source in source_paths {
         let source_path = to_real_path_os(source);
@@ -525,7 +524,6 @@ fn run_multi_source_file_batch_inner(
             .to_str()
             .map(str::to_owned)
             .unwrap_or_else(|| fsx::encode_lossless_path(Path::new(src_name)));
-        let src_name_identity = fsx::encode_lossless_path(Path::new(src_name));
         if !seen_names.insert(src_name.to_os_string()) {
             log(
                 requested_mode,
@@ -546,7 +544,7 @@ fn run_multi_source_file_batch_inner(
             preview_only,
             replace_dest_symlink,
             merge_collision_policy,
-            Some(&destination_index),
+            false,
         );
         planned_bytes = planned_bytes.saturating_add(ps.planned_bytes);
         total_regular_files =
@@ -559,17 +557,10 @@ fn run_multi_source_file_batch_inner(
         if ps.has_planned_changes {
             has_planned_changes = true;
         }
-        source_rel_files.insert(src_name_identity);
         batch_items.push((src_mnt, ps.planned_bytes, ps.has_planned_changes));
     }
 
-    let uncollided_files = destination_index
-        .entries
-        .iter()
-        .filter(|(identity_rel, entry)| {
-            entry.kind == DestinationKind::Regular && !source_rel_files.contains(*identity_rel)
-        })
-        .count() as u64;
+    let uncollided_files = destination_uncollided_files(&dst_mnt, &seen_names);
 
     let preview_root_path = Path::new(&dst_display);
     print_preview_root_line(preview_root_path, false, true);
@@ -814,12 +805,10 @@ fn run_multi_source_file_batch_inner(
     let completed_batch_items: Vec<(PathBuf, u64)>;
 
     if matches!(backend, TransferBackend::Rust) {
-        let destination_media = dev_media_kind(&dst_mnt);
-        let media = batch_items
-            .iter()
-            .fold(destination_media, |current, (source, _, _)| {
-                transfer_media_kind(current, dev_media_kind(source))
-            });
+        let media = batch_media_kind(
+            std::iter::once(dst_mnt.as_path())
+                .chain(batch_items.iter().map(|(source, _, _)| source.as_path())),
+        );
         configure_rayon_threads_for_media(media);
         let transfer = run_rust_file_batch(
             &batch_items,
@@ -1050,7 +1039,8 @@ pub(crate) fn flush_destination_writes(
     let flush_device_start = flush_device_window.current_totals();
     let flush_write_start = flush_device_start.1;
     let flush_start = Instant::now();
-    let proc_start = read_proc_io_counters(std::process::id());
+    let flush_process_window = ProcessIoWindow::from_pid(std::process::id());
+    let proc_start = flush_process_window.current_totals();
     let (flush_tx, flush_rx) = mpsc::channel::<bool>();
     let target_for_flush = target.clone();
     let flush_thread = thread::spawn(move || {
@@ -1073,7 +1063,7 @@ pub(crate) fn flush_destination_writes(
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Some(snapshot) = progress.as_ref() {
                     let now = Instant::now();
-                    let proc_now = read_proc_io_counters(std::process::id());
+                    let proc_now = flush_process_window.current_totals();
                     let proc_extra = proc_io_deltas(proc_start, proc_now);
                     let device_now = flush_device_window.current_totals();
                     let device_extra = device_io_deltas(flush_device_start, device_now);
@@ -1170,7 +1160,7 @@ pub(crate) fn flush_destination_writes(
     let flush_write_end = flush_device_end.1;
 
     if let Some(snapshot) = progress {
-        let proc_end = read_proc_io_counters(std::process::id());
+        let proc_end = flush_process_window.current_totals();
         let proc_extra = proc_io_deltas(proc_start, proc_end);
         let device_extra = device_io_deltas(flush_device_start, flush_device_end);
         let merged_proc_deltas = ProcIoDeltas {

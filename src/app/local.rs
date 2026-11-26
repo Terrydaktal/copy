@@ -10,7 +10,7 @@ use crate::output::{
     format_number, log, log_transfer_complete, print_changed_top_preview_with_cache,
     print_copy_duration_summary, print_counts_table, print_preview_counts_table,
     print_preview_root_line, remap_item_under_prefix, remap_path_set_under_prefix,
-    render_showall_tree_to_string_with_cache, ENDC, FAIL,
+    render_showall_tree_to_string_with_cache, PreviewCache, ENDC, FAIL,
 };
 use crate::plan::{
     can_fast_rename_same_fs, count_tree_any, create_destination_parents_path,
@@ -27,7 +27,7 @@ use crate::transfer::{
     run_rsync_transfer_os, run_rust_transfer, run_sync_cleanup_phase, run_test_hook,
     RsyncCollisionPolicy, TransferJournal,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Write};
@@ -631,7 +631,7 @@ fn run_local_transfer_inner(request: LocalTransferRequest<'_>) -> i32 {
                 preview_only,
                 args.replace_dest_symlink,
                 args.merge_collision_policy,
-                None,
+                true,
             ),
         };
 
@@ -651,9 +651,9 @@ fn run_local_transfer_inner(request: LocalTransferRequest<'_>) -> i32 {
     let mod_dirs = prescan.mod_dirs;
     let uncollided_dirs = prescan.uncollided_dirs;
     let mut transfer_manifest = prescan.transfer_manifest;
-    let mut display_change_preview = prescan.change_preview.clone();
+    let mut display_change_preview = prescan.change_preview;
     let mut source_display_paths: HashSet<String> = if args.showall {
-        prescan.source_display_paths.iter().cloned().collect()
+        prescan.source_display_paths.into_iter().collect()
     } else {
         HashSet::new()
     };
@@ -897,8 +897,8 @@ fn run_local_transfer_inner(request: LocalTransferRequest<'_>) -> i32 {
         const BODY_MAX_LINES: usize = 25;
         let max_depth = args.tree_depth.unwrap_or(1);
         let trunc = args.tree_trunc.max(1);
-        let mut dir_cache: HashMap<PathBuf, Vec<(String, bool)>> = HashMap::new();
         let preview_tree = build_change_tree(&display_change_preview);
+        let mut dir_cache = PreviewCache::for_depth_retries(max_depth > 1);
 
         let mut best_render: Option<String> = None;
         for try_depth in 1..=max_depth {

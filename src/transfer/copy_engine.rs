@@ -86,7 +86,22 @@ pub(crate) fn interrupted() -> bool {
 /// This deliberately hashes both paths after publication rather than trusting
 /// the copy primitive: reflinks, copy_file_range, sparse writes, and resumed
 /// destinations all receive the same verification.
+#[derive(Default)]
+pub(crate) struct VerificationBuffers {
+    source: Vec<u8>,
+    destination: Vec<u8>,
+}
+
+#[cfg(test)]
 pub(crate) fn verify_regular_file_pair(source: &Path, destination: &Path) -> io::Result<()> {
+    verify_regular_file_pair_with_buffers(source, destination, &mut VerificationBuffers::default())
+}
+
+pub(crate) fn verify_regular_file_pair_with_buffers(
+    source: &Path,
+    destination: &Path,
+    buffers: &mut VerificationBuffers,
+) -> io::Result<()> {
     let source_meta = fs::metadata(source)?;
     let destination_meta = fs::metadata(destination)?;
     if !source_meta.is_file() || !destination_meta.is_file() {
@@ -108,12 +123,22 @@ pub(crate) fn verify_regular_file_pair(source: &Path, destination: &Path) -> io:
 
     let mut source_file = open_source_noatime(source)?;
     let mut destination_file = File::open(destination)?;
+    let chunk = source_meta.len().clamp(1, 1024 * 1024) as usize;
+    verify_streams(&mut source_file, &mut destination_file, buffers, chunk)
+}
+
+fn verify_streams(
+    source_file: &mut impl Read,
+    destination_file: &mut impl Read,
+    buffers: &mut VerificationBuffers,
+    chunk: usize,
+) -> io::Result<()> {
     let mut source_hash = Sha256::new();
     let mut destination_hash = Sha256::new();
-    // Keep verification buffers on the heap; Rust's test worker stacks are
-    // intentionally small and two 1 MiB arrays would overflow them.
-    let mut source_buf = vec![0u8; 1024 * 1024];
-    let mut destination_buf = vec![0u8; 1024 * 1024];
+    // Heap scratch belongs to the worker and grows only when needed. Read each
+    // descriptor freshly, retaining independent SHA-256 verification.
+    let source_buf = transfer_buffer(&mut buffers.source, chunk);
+    let destination_buf = transfer_buffer(&mut buffers.destination, chunk);
     loop {
         if interrupted() {
             return Err(io::Error::new(
@@ -121,8 +146,8 @@ pub(crate) fn verify_regular_file_pair(source: &Path, destination: &Path) -> io:
                 "verification cancelled",
             ));
         }
-        let source_read = source_file.read(&mut source_buf)?;
-        let destination_read = destination_file.read(&mut destination_buf)?;
+        let source_read = super::content::fill_chunk(source_file, source_buf)?;
+        let destination_read = super::content::fill_chunk(destination_file, destination_buf)?;
         if source_read != destination_read {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -321,7 +346,7 @@ fn open_destination_for_update(destination: &Path) -> io::Result<File> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn persist_temp_path(staged: TempPath, destination: &Path) -> io::Result<()> {
+fn persist_temp_path(mut staged: TempPath, destination: &Path) -> io::Result<()> {
     run_test_hook("before-publication", destination);
     let parent = destination.parent().unwrap_or_else(|| Path::new("."));
     let temp_name = staged
@@ -352,7 +377,9 @@ fn persist_temp_path(staged: TempPath, destination: &Path) -> io::Result<()> {
     if let Some(error) = error {
         return Err(error);
     }
-    std::mem::forget(staged);
+    // renameat consumed the name, not the heap allocation owned by TempPath.
+    // Drop that allocation without unlinking a newly reused staging name.
+    staged.disable_cleanup(true);
     run_test_hook("after-publication", destination);
     Ok(())
 }
@@ -634,7 +661,7 @@ where
         dst,
         media,
         reusable_buf,
-        false,
+        None,
         cancellation(),
         on_bytes,
     )
@@ -651,19 +678,13 @@ where
     F: FnMut(u64),
 {
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
-    ensure_no_symlink_ancestors(parent)?;
-    fs::create_dir_all(parent)?;
-    ensure_no_symlink_ancestors(parent)?;
-    let staged = tempfile::Builder::new()
-        .prefix(".copy-rs-partial-")
-        .tempfile_in(parent)?
-        .into_temp_path();
+    let (staged_file, staged) = create_staged_file(parent)?;
     let copied = copy_file_preserve_with_progress_buffer_inner(
         src,
         staged.as_ref(),
         media,
         buffer,
-        true,
+        Some(staged_file),
         cancellation(),
         on_bytes,
     )?;
@@ -679,12 +700,55 @@ where
     Ok(copied)
 }
 
+/// Keep the exclusive creation descriptor through the data and metadata writes.
+/// On Linux/Android create relative to the checked parent capability, so a
+/// swapped ancestor cannot redirect that creation to a different directory.
+fn create_staged_file(parent: &Path) -> io::Result<(File, TempPath)> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".copy-rs-partial-");
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use nix::fcntl::{openat, OFlag};
+        use nix::sys::stat::Mode;
+        let directory = match open_directory_nofollow(parent) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                ensure_no_symlink_ancestors(parent)?;
+                fs::create_dir_all(parent)?;
+                open_directory_nofollow(parent)?
+            }
+            result => result?,
+        };
+        let staged = builder.make_in(parent, |path| {
+            let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+            let fd = openat(
+                Some(directory.as_raw_fd()),
+                Path::new(name),
+                OFlag::O_RDWR
+                    | OFlag::O_CREAT
+                    | OFlag::O_EXCL
+                    | OFlag::O_NOFOLLOW
+                    | OFlag::O_CLOEXEC,
+                Mode::S_IRUSR | Mode::S_IWUSR,
+            )?;
+            Ok(unsafe { File::from_raw_fd(fd) })
+        })?;
+        Ok(staged.into_parts())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        ensure_no_symlink_ancestors(parent)?;
+        fs::create_dir_all(parent)?;
+        ensure_no_symlink_ancestors(parent)?;
+        Ok(builder.tempfile_in(parent)?.into_parts())
+    }
+}
+
 pub(crate) fn copy_file_preserve_with_progress_buffer_inner<F>(
     src: &Path,
     dst: &Path,
     media: MediaKind,
     reusable_buf: &mut Vec<u8>,
-    parent_ready: bool,
+    staged_file: Option<File>,
     cancelled: Option<&AtomicBool>,
     mut on_bytes: F,
 ) -> io::Result<u64>
@@ -698,7 +762,7 @@ where
         return Err(io::Error::new(io::ErrorKind::Interrupted, "copy cancelled"));
     }
     let meta = fs::symlink_metadata(src)?;
-    if !parent_ready {
+    if staged_file.is_none() {
         if let Some(parent) = dst.parent() {
             ensure_no_symlink_ancestors(parent)?;
             fs::create_dir_all(parent)?;
@@ -706,7 +770,10 @@ where
         }
     }
     let mut in_file = open_source_noatime(src)?;
-    let mut out_file = open_destination_for_update(dst)?;
+    let mut out_file = match staged_file {
+        Some(file) => file,
+        None => open_destination_for_update(dst)?,
+    };
     mark_test_transfer_started(dst);
     advise_sequential(&in_file);
 
@@ -744,20 +811,13 @@ where
         }
     } else {
         if meta.len() >= 64 * 1024 * 1024 {
-            unsafe {
-                let _ = nix::libc::posix_fallocate(
-                    out_file.as_raw_fd(),
-                    0,
-                    meta.len() as nix::libc::off_t,
-                );
-            }
+            preallocate_keep_size(&out_file, meta.len());
         }
         match copy_file_range_all(&in_file, &out_file, meta.len(), cancelled, &mut on_bytes)? {
             Some(total) => total,
             None => {
-                in_file.seek(SeekFrom::Start(0))?;
-                out_file.set_len(0)?;
-                out_file.seek(SeekFrom::Start(0))?;
+                // copy_file_range_all permits fallback only before it copies
+                // any bytes. The reservation leaves both offsets and EOF alone.
                 copy_buffered(
                     &mut in_file,
                     &mut out_file,
@@ -774,6 +834,19 @@ where
     apply_file_metadata_fd(&out_file, &meta)?;
     advise_drop_cache(&in_file);
     Ok(total)
+}
+
+fn preallocate_keep_size(file: &File, size: u64) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Ok(size) = nix::libc::off_t::try_from(size) {
+        // Best effort, as before. Unsupported mounts use ordinary writes;
+        // ENOSPC, short writes and read errors still propagate from actual I/O.
+        unsafe {
+            nix::libc::fallocate(file.as_raw_fd(), nix::libc::FALLOC_FL_KEEP_SIZE, 0, size);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = (file, size);
 }
 
 fn transfer_buffer(buffer: &mut Vec<u8>, desired: usize) -> &mut [u8] {
@@ -818,6 +891,7 @@ where
     Ok(total)
 }
 
+#[cfg(test)]
 pub(crate) fn copy_file_preserve_with_progress_buf<F>(
     src: &Path,
     dst: &Path,
@@ -831,6 +905,7 @@ where
     copy_file_preserve_with_progress_buffer(src, dst, MediaKind::Other, &mut buf, on_bytes)
 }
 
+#[cfg(test)]
 pub(crate) fn copy_file_preserve_with_progress<F>(
     src: &Path,
     dst: &Path,
@@ -842,6 +917,7 @@ where
     copy_file_preserve_with_progress_buf(src, dst, 1024 * 1024, on_bytes)
 }
 
+#[cfg(test)]
 pub(crate) fn copy_file_preserve(src: &Path, dst: &Path) -> io::Result<u64> {
     copy_file_preserve_with_progress(src, dst, |_| {})
 }
@@ -995,13 +1071,18 @@ pub(crate) fn ensure_directory_target(path: &Path, replace_conflict: bool) -> io
 }
 
 pub(crate) fn copy_path_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+    copy_path_recursive_with_buffer(src, dst, &mut Vec::new())
+}
+
+fn copy_path_recursive_with_buffer(src: &Path, dst: &Path, buffer: &mut Vec<u8>) -> io::Result<()> {
     let meta = fs::symlink_metadata(src)?;
     if meta.file_type().is_symlink() {
         copy_symlink_atomic(src, dst)?;
         return Ok(());
     }
     if meta.is_file() {
-        let _ = copy_file_preserve(src, dst)?;
+        let _ =
+            copy_file_preserve_with_progress_buffer(src, dst, MediaKind::Other, buffer, |_| {})?;
         return Ok(());
     }
 
@@ -1012,7 +1093,7 @@ pub(crate) fn copy_path_recursive(src: &Path, dst: &Path) -> io::Result<()> {
         let ent = ent?;
         let child_src = ent.path();
         let child_dst = dst.join(ent.file_name());
-        copy_path_recursive(&child_src, &child_dst)?;
+        copy_path_recursive_with_buffer(&child_src, &child_dst, buffer)?;
     }
     let atime = FileTime::from_last_access_time(&meta);
     let mtime = FileTime::from_last_modification_time(&meta);
@@ -1103,6 +1184,179 @@ fn set_directory_times_checked(path: &Path, atime: FileTime, mtime: FileTime) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_writes_use_exclusive_fd_not_reopened_path() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        fs::write(&source, b"new bytes").unwrap();
+        let (fd, mut stage) = create_staged_file(root.path()).unwrap();
+        let path: &Path = stage.as_ref();
+        let original = root.path().join("original");
+        fs::rename(path, &original).unwrap();
+        fs::write(path, b"unrelated").unwrap();
+        let mut reported = 0;
+        let copied = copy_file_preserve_with_progress_buffer_inner(
+            &source,
+            path,
+            MediaKind::Other,
+            &mut Vec::new(),
+            Some(fd),
+            None,
+            |bytes| reported += bytes,
+        )
+        .unwrap();
+        assert_eq!((copied, reported), (9, 9));
+        assert_eq!(fs::read(path).unwrap(), b"unrelated");
+        assert_eq!(fs::read(original).unwrap(), b"new bytes");
+        stage.disable_cleanup(true);
+    }
+
+    #[test]
+    fn preallocation_for_buffered_fallback_does_not_set_eof_or_offset() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("source");
+        fs::write(&src, b"actual data").unwrap();
+        let dst = root.path().join("destination");
+        let mut file = File::create(&dst).unwrap();
+        preallocate_keep_size(&file, 2 * 1024 * 1024);
+        assert_eq!(file.metadata().unwrap().len(), 0);
+        assert_eq!(file.stream_position().unwrap(), 0);
+        let mut progress = 0;
+        let n = copy_buffered(
+            &mut File::open(src).unwrap(),
+            &mut file,
+            &mut [0u8; 4],
+            MediaKind::Other,
+            None,
+            &mut |done| progress += done,
+        )
+        .unwrap();
+        assert_eq!((n, progress), (11, 11));
+        assert_eq!(fs::read(dst).unwrap(), b"actual data");
+    }
+
+    #[test]
+    fn verification_buffers_are_size_aware_reused_and_still_detect_corruption() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let destination = root.path().join("destination");
+        let mut buffers = VerificationBuffers::default();
+        fs::write(&source, b"first").unwrap();
+        fs::write(&destination, b"first").unwrap();
+        verify_regular_file_pair_with_buffers(&source, &destination, &mut buffers).unwrap();
+        assert_eq!(buffers.source.len(), 5);
+        assert_eq!(buffers.destination.len(), 5);
+        let allocation = (buffers.source.as_ptr(), buffers.destination.as_ptr());
+        fs::write(&source, b"two").unwrap();
+        fs::write(&destination, b"two").unwrap();
+        verify_regular_file_pair_with_buffers(&source, &destination, &mut buffers).unwrap();
+        assert_eq!(
+            allocation,
+            (buffers.source.as_ptr(), buffers.destination.as_ptr())
+        );
+        fs::write(&destination, b"bad").unwrap();
+        let error =
+            verify_regular_file_pair_with_buffers(&source, &destination, &mut buffers).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("SHA-256"));
+        fs::write(&source, []).unwrap();
+        fs::write(&destination, []).unwrap();
+        verify_regular_file_pair_with_buffers(&source, &destination, &mut buffers).unwrap();
+        assert_eq!(
+            allocation,
+            (buffers.source.as_ptr(), buffers.destination.as_ptr())
+        );
+        fs::write(&source, vec![0x5a; 1024 * 1024 + 1]).unwrap();
+        fs::write(&destination, vec![0x5a; 1024 * 1024 + 1]).unwrap();
+        verify_regular_file_pair_with_buffers(&source, &destination, &mut buffers).unwrap();
+        assert_eq!(buffers.source.len(), 1024 * 1024);
+        assert_eq!(buffers.destination.len(), 1024 * 1024);
+    }
+
+    struct ShortReader<'a> {
+        bytes: &'a [u8],
+        maximum: usize,
+        interrupt_once: bool,
+    }
+
+    impl Read for ShortReader<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.interrupt_once {
+                self.interrupt_once = false;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let count = self.maximum.min(buffer.len()).min(self.bytes.len());
+            buffer[..count].copy_from_slice(&self.bytes[..count]);
+            self.bytes = &self.bytes[count..];
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn sha_verification_keeps_uneven_short_reads_interrupts_and_length_failures_correct() {
+        let mut buffers = VerificationBuffers::default();
+        let mut source = ShortReader {
+            bytes: b"the complete payload",
+            maximum: 3,
+            interrupt_once: true,
+        };
+        let mut destination = ShortReader {
+            bytes: b"the complete payload",
+            maximum: 7,
+            interrupt_once: false,
+        };
+        verify_streams(&mut source, &mut destination, &mut buffers, 8).unwrap();
+        assert!(verify_streams(&mut &b"short"[..], &mut &b"longer"[..], &mut buffers, 8).is_err());
+        struct FailedReader;
+        impl Read for FailedReader {
+            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+        }
+        let error =
+            verify_streams(&mut FailedReader, &mut &b"data"[..], &mut buffers, 8).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn recursive_backup_buffer_stays_lazy_and_preserves_tree_metadata_and_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let destination = root.path().join("destination");
+        fs::create_dir_all(source.join("nested")).unwrap();
+        fs::write(source.join("nested/empty"), []).unwrap();
+        symlink("nested/empty", source.join("link")).unwrap();
+        fs::set_permissions(source.join("nested"), fs::Permissions::from_mode(0o750)).unwrap();
+        let timestamp = FileTime::from_unix_time(1_600_000_000, 123);
+        set_file_times(source.join("nested"), timestamp, timestamp).unwrap();
+        let mut buffer = Vec::new();
+        copy_path_recursive_with_buffer(&source, &destination, &mut buffer).unwrap();
+        assert_eq!(buffer.capacity(), 0);
+        assert_eq!(fs::read(destination.join("nested/empty")).unwrap(), b"");
+        assert_eq!(
+            fs::read_link(destination.join("link")).unwrap(),
+            PathBuf::from("nested/empty")
+        );
+        let copied_metadata = fs::metadata(destination.join("nested")).unwrap();
+        assert_eq!(copied_metadata.mode() & 0o777, 0o750);
+        assert_eq!(
+            FileTime::from_last_modification_time(&copied_metadata),
+            timestamp
+        );
+        fs::write(source.join("nested/one"), b"one").unwrap();
+        fs::write(source.join("nested/two"), b"two").unwrap();
+        copy_path_recursive_with_buffer(&source, &root.path().join("nonempty"), &mut buffer)
+            .unwrap();
+        assert_eq!(
+            fs::read(root.path().join("nonempty/nested/one")).unwrap(),
+            b"one"
+        );
+        assert_eq!(
+            fs::read(root.path().join("nonempty/nested/two")).unwrap(),
+            b"two"
+        );
+    }
 
     #[test]
     fn transfer_buffer_reuses_storage_and_respects_small_chunks() {

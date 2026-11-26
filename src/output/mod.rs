@@ -9,7 +9,7 @@ pub(crate) use eta::TransferEtaEstimator;
 pub(crate) use preview::{
     build_change_tree, collect_source_top_entries, print_changed_top_preview,
     print_changed_top_preview_with_cache, remap_item_under_prefix, remap_path_set_under_prefix,
-    render_showall_tree_to_string_with_cache,
+    render_showall_tree_to_string_with_cache, PreviewCache,
 };
 pub(crate) use progress::{
     finish_progress_render_state, format_bytes_binary, print_copy_duration_summary,

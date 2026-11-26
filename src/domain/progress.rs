@@ -1,4 +1,5 @@
 use super::{EtaProgressTotals, EtaWorkload};
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -99,13 +100,15 @@ pub(crate) struct ProgressSnapshot {
 pub(crate) struct DeviceIoWindow {
     pub(crate) src_keys: Vec<(u64, u64)>,
     pub(crate) dst_keys: Vec<(u64, u64)>,
+    pub(crate) read_buffer: Mutex<String>,
 }
 
 #[derive(Default)]
 pub(crate) struct ProcessIoWindow {
-    pub(crate) pid: u32,
+    pub(crate) read_path: PathBuf,
     pub(crate) last_at: Option<Instant>,
     pub(crate) last_counters: Option<ProcIoCounters>,
+    pub(crate) read_buffer: Mutex<String>,
 }
 
 pub(crate) struct InflightWriteLimiter {
