@@ -1,14 +1,17 @@
 //! Application entry flow: validation, planning, execution, and summaries.
 
 use super::local::{run_local_transfer, LocalTransferRequest};
-use crate::cli::parse_args;
+use crate::cli::{parse_args, JournalCommand};
 use crate::domain::{LogLevel, MergeCollisionPolicy, TransferMode};
 use crate::output::log;
 use crate::plan::{
     create_destination_parents_path, enrich_remote_spec, parse_remote_spec,
     reject_symlink_parent_ancestors, to_real_path_os,
 };
-use crate::transfer::{run_multi_source_file_batch, run_remote_transfer_mode};
+use crate::transfer::{
+    acknowledge_operation_journal, inspect_operation_journal, list_operation_journals,
+    run_multi_source_file_batch, run_remote_transfer_mode,
+};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -17,6 +20,24 @@ pub(crate) fn run() -> i32 {
         Ok(a) => a,
         Err(code) => return code,
     };
+
+    if let Some(command) = args.journal_command.take() {
+        let result = match command {
+            JournalCommand::History(None) => list_operation_journals(),
+            JournalCommand::History(Some(id)) => inspect_operation_journal(&id),
+            JournalCommand::Acknowledge(id) => acknowledge_operation_journal(&id),
+        };
+        return match result {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!(
+                    "copy: {}",
+                    fsx::terminal::escape_terminal_text(&error.to_string())
+                );
+                1
+            }
+        };
+    }
 
     let requested_mode = if args.move_mode {
         TransferMode::Move

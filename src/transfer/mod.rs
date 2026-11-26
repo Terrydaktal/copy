@@ -21,7 +21,10 @@ pub(crate) use command::run_command_capture_os;
 pub(crate) use copy_engine::{
     preflight_source_file_reads, preserve_directory_times_tree, run_test_hook,
 };
-pub(crate) use journal::TransferJournal;
+pub(crate) use journal::{
+    acknowledge_operation_journal, inspect_operation_journal, list_operation_journals,
+    TransferJournal,
+};
 pub(crate) use local::run_rust_transfer;
 pub(crate) use orchestrator::{
     flush_destination_writes, report_source_read_preflight_failures, run_move_cleanup_phase,

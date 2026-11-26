@@ -140,13 +140,77 @@ runs the remote CLI tests against production and diagnostic artifacts.
   filenames are preserved. Remote endpoint syntax remains UTF-8 text by definition.
 - Rust regular-file and symlink replacements are staged and published atomically; interrupted copies leave only disposable `.copy-rs-partial-*` files.
 - Final regular-file creation and atomic publication use descriptor-relative, no-follow parent opens on Linux. A symlinked ancestor is rejected rather than allowing a path race to redirect the transfer; an existing final destination symlink keeps the documented follow-or-replace policy.
-- Every local and remote operation, including multi-source batches, has a durable journal under `$XDG_STATE_HOME/copy-rs` (or `$HOME/.local/state/copy-rs`). Journal records are mode 0600 and fsynced through `planned`, `transferring`, `published`, `failed`, and `complete` states, with an operation ID, build commit, transition sequence and timestamps. Retention is bounded to the newest 128 journal files. Only journals that stop during an active transfer or publication are reported as interrupted; validated failures are retained for diagnostics without creating a false crash warning. A crash leaves the journal for inspection and the next operation reports it; staging and the idempotent planner make retrying safe without silently resuming an unknown partial transfer.
+- Every local and remote operation, including multi-source batches, has a durable, private journal under `$XDG_STATE_HOME/copy-rs` (or `$HOME/.local/state/copy-rs`). Known failures remain available for inspection without repeated warnings. New journals hold an operation lock so concurrent commands do not label a running transfer interrupted; genuinely interrupted operations receive one concise notice per unresolved transition. See **Operation history and acknowledgement** below.
 - The Rust backend handles `SIGINT` and `SIGTERM` at copy-buffer checkpoints, returns a non-zero interrupted status, and skips move cleanup when the transfer was interrupted. Rsync-backed modes also terminate and reap their child process when the wrapper receives either signal.
 - Rsync uses `--partial` and `--protect-args`, but exit status 24 is treated as an incomplete transfer and never committed as a move.
 - Incomplete source or destination scans fail closed before sync deletion or move cleanup.
 - Local move cleanup validates source identity and destination content before deletion, then flushes the source filesystem separately.
 - ETA forecasting uses the planned operation order, actual out-of-order completion markers, per-file-size-bin fixed/byte cost models, capacity-regime detection, and a stage-aware writeback forecast.
 - ETA P10/P50/P90 values come from sampled model forecasts rather than fixed display offsets. Completed forecasts are persisted as numeric, path-free priors keyed by the source/destination device pair and media class under `$XDG_STATE_HOME/copy-rs/eta-priors.v2` (or `$HOME/.local/state/copy-rs/eta-priors.v2`). Set `COPY_RS_DISABLE_ETA_PRIORS=1` to disable loading and saving them.
+
+## Operation history and acknowledgement
+
+These standalone commands do not plan, start, resume or retry a transfer:
+
+```sh
+copy --history
+copy --history 12345-1786542512313016209
+copy --acknowledge 12345-1786542512313016209
+```
+
+Use the operation ID shown by `--history`, not a source/destination path. These
+commands cannot be combined with transfer operands or options, including
+`--move`, `--preview` or privilege escalation.
+
+- `--history` lists retained journals; adding an ID inspects that operation.
+  Inspection is read-only and does not mark a notice shown or acknowledged.
+- `--acknowledge ID` records that an inactive operation has been reviewed. It is
+  idempotent and preserves both the journal and its actual outcome. Acknowledging
+  an interrupted or failed operation does **not** mark it successful or verify
+  any files. The acknowledgement applies to the current journal revision, not
+  permanently to its ID: a later unresolved transition can be reported again.
+  Active operations and uncertain states or owners cannot be acknowledged.
+- Known `failed` and `aborted` outcomes stay quiet on subsequent copy/move runs,
+  including intentional cancellations. Their original error remains authoritative.
+- An unresolved transfer/publication whose owner is no longer active gets one
+  aggregate notice on the next normal invocation, with a pointer to `--history`.
+  Durable notification markers prevent the same transition being announced by
+  every subsequent invocation, including concurrent commands.
+- Fresh journals record process identity and hold an exclusive operation lock.
+  Legacy journals remain readable; an ambiguous live legacy PID is treated
+  conservatively, not guessed to be an interrupted operation.
+- Successful operations clear their own journal. A later successful operation
+  never resolves an older journal merely because the paths match.
+- Notification and acknowledgement metadata are separate from transfer state.
+  Retained journals are no longer automatically deleted by a 128-file pruning
+  pass, and this change does not delete or acknowledge existing user journals.
+  All retained diagnostics remain private; command output escapes terminal
+  controls, and IDs cannot select arbitrary files or traverse symlinks.
+
+Journal files are diagnostic evidence, not a backup of transferred data. Neither
+a stale journal nor a progress counter proves that files are missing or intact;
+use content verification when that assurance is required.
+
+Focused verification requirements (owner: Copy operation lifecycle):
+
+| Requirement | Observable contract / automated check |
+| --- | --- |
+| JOURNAL-KNOWN-FAILURE | Historical failed/aborted journals remain byte-for-byte intact and do not repeat crash warnings. |
+| JOURNAL-INTERRUPTED-ONCE | A definitely inactive unresolved transition produces one summary; subsequent/concurrent invocations stay quiet; a new unresolved transition can be reported. |
+| JOURNAL-ACTIVE-OWNER | A held operation lock or conservatively live legacy owner is never reported interrupted or acknowledged. |
+| JOURNAL-HISTORY-READONLY | List/inspect never create state, notices, acknowledgements, source or destination files. |
+| JOURNAL-ACK-EVIDENCE | Acknowledgement is idempotent, preserves outcome/evidence and never resumes a transfer or marks it complete. |
+| JOURNAL-INPUT-SAFETY | Invalid/mixed CLI arguments, traversal IDs, symlinks, oversized/malformed records and control-character labels cannot redirect writes or inject terminal controls. |
+| JOURNAL-SUCCESS-INDEPENDENT | A successful later copy removes only its own journal, without resolving unrelated older operations. |
+
+Cases live in `tests/test_copy_journal.py` and the journal module's Rust tests.
+CI runs the black-box suite against both its diagnostic and production release
+artifacts. Run the production suite from the workspace root with:
+
+```sh
+COPY_RS_COPY_BIN="$PWD/target/release/copy-rs" \
+  python3 -m unittest discover -s tools/copy/tests -p test_copy_journal.py -v
+```
 
 ## Performance Build Settings
 

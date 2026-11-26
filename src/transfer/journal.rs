@@ -1,17 +1,26 @@
 //! Durable local-operation journal for crash and interruption recovery.
 
 use crate::domain::TransferMode;
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod history;
+mod record;
+mod storage;
+
+pub(crate) use history::{
+    acknowledge_operation_journal, inspect_operation_journal, list_operation_journals,
+};
+use storage::JournalDirectory;
+
 pub(crate) struct TransferJournal {
-    path: PathBuf,
     file: File,
     completed: bool,
     sequence: u64,
+    directory: JournalDirectory,
+    operation_id: String,
 }
 
 impl TransferJournal {
@@ -25,24 +34,32 @@ impl TransferJournal {
         destination: &Path,
         mode: TransferMode,
     ) -> io::Result<Self> {
-        let directory = journal_directory();
-        fs::create_dir_all(&directory)?;
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
-        report_stale_journals(&directory);
+        let directory = JournalDirectory::open(&journal_directory(), true)?
+            .ok_or_else(|| io::Error::other("operation journal directory is unavailable"))?;
+        // Retained history is diagnostic evidence, not a prerequisite for an
+        // unrelated operation. Unsafe/unreadable history is exposed on demand.
+        let _ = history::report_interruptions(&directory);
 
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
         let operation_id = format!("{}-{timestamp}", std::process::id());
-        let path = directory.join(format!("operation-{operation_id}.journal"));
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .append(true)
-            .mode(0o600)
-            .open(&path)?;
-        writeln!(file, "version=2")?;
+        let mut file = directory.create_journal(&operation_id)?;
+        // The descriptor owns the lease until Drop, including while recording
+        // terminal outcomes. A PID can be reused; this lock cannot outlive its FD.
+        storage::try_lock(&file)?
+            .then_some(())
+            .ok_or_else(|| io::Error::other("new operation journal unexpectedly already locked"))?;
+        writeln!(file, "version=3")?;
+        writeln!(file, "lock=flock")?;
         writeln!(file, "operation_id={operation_id}")?;
+        if let Some(boot_id) = record::boot_id() {
+            writeln!(file, "owner_boot_id={boot_id}")?;
+        }
+        if let Some(starttime) = record::process_starttime(std::process::id()) {
+            writeln!(file, "owner_starttime={starttime}")?;
+        }
         writeln!(
             file,
             "build_git_sha={}",
@@ -60,12 +77,14 @@ impl TransferJournal {
         )?;
         writeln!(file, "state=planned")?;
         file.sync_all()?;
+        directory.sync()?;
         crash_test_boundary("planned");
         Ok(Self {
-            path,
             file,
             completed: false,
             sequence: 0,
+            directory,
+            operation_id,
         })
     }
 
@@ -94,13 +113,15 @@ impl TransferJournal {
     pub(crate) fn complete(mut self) -> io::Result<()> {
         self.mark("complete")?;
         self.completed = true;
-        fs::remove_file(&self.path)
+        self.directory
+            .remove_journal(&self.operation_id, &self.file)
     }
 
     pub(crate) fn abandon(mut self, reason: &str) -> io::Result<()> {
         self.mark(&format!("aborted:{reason}"))?;
         self.completed = true;
-        fs::remove_file(&self.path)
+        self.directory
+            .remove_journal(&self.operation_id, &self.file)
     }
 }
 
@@ -133,51 +154,5 @@ fn journal_directory() -> PathBuf {
         .join("copy-rs")
 }
 
-fn report_stale_journals(directory: &Path) {
-    let Ok(entries) = fs::read_dir(directory) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if entry
-            .path()
-            .extension()
-            .is_none_or(|extension| extension != "journal")
-        {
-            continue;
-        }
-        let state = fs::read_to_string(entry.path()).ok().and_then(|contents| {
-            contents
-                .lines()
-                .rev()
-                .find_map(|line| line.strip_prefix("state="))
-                .map(str::to_owned)
-        });
-        if matches!(
-            state.as_deref(),
-            Some("transferring" | "published" | "failed" | "aborted:source-read-preflight-failed")
-        ) {
-            eprintln!(
-                "copy: incomplete operation journal retained at {}",
-                entry.path().display()
-            );
-        }
-    }
-
-    let mut journals = fs::read_dir(directory)
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "journal"))
-        .filter_map(|entry| {
-            let modified = entry.metadata().ok()?.modified().ok()?;
-            Some((modified, entry.path()))
-        })
-        .collect::<Vec<_>>();
-    journals.sort_by_key(|(modified, _)| *modified);
-    const MAX_RETAINED_JOURNALS: usize = 128;
-    let excess = journals.len().saturating_sub(MAX_RETAINED_JOURNALS);
-    for (_, path) in journals.into_iter().take(excess) {
-        let _ = fs::remove_file(path);
-    }
-}
+#[cfg(test)]
+mod tests;

@@ -5,8 +5,15 @@ use crate::plan::parse_merge_collision_policy;
 use std::env;
 use std::ffi::OsString;
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum JournalCommand {
+    History(Option<String>),
+    Acknowledge(String),
+}
+
 #[derive(Default)]
 pub(crate) struct CliArgs {
+    pub(crate) journal_command: Option<JournalCommand>,
     pub(crate) source: OsString,
     pub(crate) destination: OsString,
     pub(crate) extra: Vec<OsString>,
@@ -32,6 +39,8 @@ pub(crate) fn usage() {
     eprintln!(
         "usage: copy [-h] [--build-info] [-m] [-s] [-o] [-c] [--create-destination-parents] [-b] [--sync] [--verify] [--replace-dest-symlink] [-v|--verbose|--showall] [-L depth] [-T trunc] [--preview] [--preview-lite] source... destination"
     );
+    eprintln!("       copy --history [OPERATION_ID]");
+    eprintln!("       copy --acknowledge OPERATION_ID");
 }
 
 fn set_merge_collision_policy(args: &mut CliArgs, policy: MergeCollisionPolicy) -> Result<(), i32> {
@@ -49,6 +58,16 @@ fn set_merge_collision_policy(args: &mut CliArgs, policy: MergeCollisionPolicy) 
 pub(crate) fn print_help() {
     println!(
         "usage: copy [-h] [-m] [-s] [-o] [-c] [--create-destination-parents] [-b] [--sync] [--verify] [--replace-dest-symlink] [-v|--verbose|--showall] [-L depth] [-T trunc] [--preview] [--preview-lite] source... destination"
+    );
+    println!();
+    println!("Journal inspection (standalone; cannot be combined with transfer options):");
+    println!("  --history [OPERATION_ID]");
+    println!("                        List retained operation journals, or inspect one. Read-only; no transfer.");
+    println!("  --acknowledge OPERATION_ID");
+    println!("                        Acknowledge an inactive retained operation without deleting its journal.");
+    println!("                        Refuses active/uncertain operations; applies to the current journal revision.");
+    println!(
+        "                        Does not resume, retry, verify, or mark the transfer successful."
     );
     println!();
     println!("Standalone copy/move with preview/progress.");
@@ -185,6 +204,43 @@ What is S?
     );
 }
 
+fn parse_journal_command(argv: &[OsString]) -> Result<Option<JournalCommand>, &'static str> {
+    let has_journal_option = argv.iter().take_while(|arg| *arg != "--").any(|arg| {
+        arg.to_str().is_some_and(|arg| {
+            arg == "--history"
+                || arg.starts_with("--history=")
+                || arg == "--acknowledge"
+                || arg.starts_with("--acknowledge=")
+        })
+    });
+    if !has_journal_option {
+        return Ok(None);
+    }
+    let first = argv.first().and_then(|arg| arg.to_str()).unwrap_or("");
+    let standalone_error = "--history and --acknowledge must be used alone, without transfer options or source/destination operands";
+    let operation_id = |value: &OsString| {
+        value
+            .to_str()
+            .filter(|value| !value.is_empty() && !value.starts_with('-'))
+            .map(str::to_owned)
+            .ok_or("journal commands require a valid UTF-8 OPERATION_ID")
+    };
+    let command = match (first, argv.len()) {
+        ("--history", 1) => JournalCommand::History(None),
+        ("--history", 2) => JournalCommand::History(Some(operation_id(&argv[1])?)),
+        ("--acknowledge", 2) => JournalCommand::Acknowledge(operation_id(&argv[1])?),
+        ("--acknowledge", 1) => return Err("--acknowledge requires an OPERATION_ID"),
+        (arg, 1) if arg.starts_with("--history=") => JournalCommand::History(Some(operation_id(
+            &OsString::from(arg.strip_prefix("--history=").unwrap()),
+        )?)),
+        (arg, 1) if arg.starts_with("--acknowledge=") => JournalCommand::Acknowledge(operation_id(
+            &OsString::from(arg.strip_prefix("--acknowledge=").unwrap()),
+        )?),
+        _ => return Err(standalone_error),
+    };
+    Ok(Some(command))
+}
+
 pub(crate) fn parse_args() -> Result<CliArgs, i32> {
     let mut args = CliArgs {
         tree_trunc: 25,
@@ -192,6 +248,18 @@ pub(crate) fn parse_args() -> Result<CliArgs, i32> {
     };
     let mut positional: Vec<OsString> = Vec::new();
     let argv: Vec<OsString> = env::args_os().skip(1).collect();
+    match parse_journal_command(&argv) {
+        Ok(Some(command)) => {
+            args.journal_command = Some(command);
+            return Ok(args);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            usage();
+            eprintln!("copy: error: {error}");
+            return Err(1);
+        }
+    }
     if argv.iter().any(|arg| arg == "--build-info") {
         fsx::build_info::print_json(fsx::build_info::current(
             env!("CARGO_PKG_NAME"),
@@ -321,4 +389,69 @@ pub(crate) fn parse_args() -> Result<CliArgs, i32> {
     args.destination = positional.pop().unwrap_or_default();
     args.extra = positional;
     Ok(args)
+}
+
+#[cfg(test)]
+mod journal_command_tests {
+    use super::*;
+
+    fn parse(argv: &[&str]) -> Result<Option<JournalCommand>, &'static str> {
+        parse_journal_command(&argv.iter().map(OsString::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn management_commands_are_standalone_and_require_explicit_acknowledgement_id() {
+        assert_eq!(
+            parse(&["--history"]),
+            Ok(Some(JournalCommand::History(None)))
+        );
+        for argv in [["--history", "123-456"].as_slice(), &["--history=123-456"]] {
+            assert_eq!(
+                parse(argv),
+                Ok(Some(JournalCommand::History(Some("123-456".into()))))
+            );
+        }
+        for argv in [
+            ["--acknowledge", "123-456"].as_slice(),
+            &["--acknowledge=123-456"],
+        ] {
+            assert_eq!(
+                parse(argv),
+                Ok(Some(JournalCommand::Acknowledge("123-456".into())))
+            );
+        }
+        for argv in [
+            vec!["--acknowledge"],
+            vec!["--acknowledge="],
+            vec!["--history="],
+            vec!["--history", "--preview"],
+            vec!["--history", "--acknowledge", "123-456"],
+            vec!["--acknowledge", "123-456", "--sudo"],
+            vec!["--history", "--build-info"],
+            vec!["--move", "--history"],
+            vec!["source", "--history"],
+            vec!["--history", "source", "destination"],
+        ] {
+            assert!(
+                parse(&argv).is_err(),
+                "accepted mixed management arguments: {argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn end_of_options_keeps_journal_option_names_as_filesystem_operands() {
+        assert_eq!(parse(&["--", "--history", "destination"]), Ok(None));
+        assert_eq!(parse(&["source", "destination"]), Ok(None));
+    }
+
+    #[test]
+    fn non_utf8_operation_id_is_rejected_without_a_lossy_conversion() {
+        use std::os::unix::ffi::OsStringExt;
+        assert!(parse_journal_command(&[
+            OsString::from("--acknowledge"),
+            OsString::from_vec(vec![0xff]),
+        ])
+        .is_err());
+    }
 }
