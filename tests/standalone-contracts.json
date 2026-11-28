@@ -1,0 +1,20 @@
+{
+  "owner": "copy",
+  "requirements": [
+    {
+      "id": "COPY-STANDALONE",
+      "contract": "The binary reports its own package/revision and does not need to be launched from its repository.",
+      "cases": ["test_standalone.StandaloneContract.test_build_identity_from_another_working_directory"]
+    },
+    {
+      "id": "COPY-JOURNAL-PROVENANCE",
+      "contract": "The retained journal identifies the same application build as --build-info, including at crash boundaries.",
+      "cases": ["test_copy_faults.CopyFaultIntegrationTests.test_hard_crash_retains_each_journal_boundary"]
+    },
+    {
+      "id": "COPY-STANDALONE-ARTIFACTS",
+      "contract": "Release CLI and real rsync/SSH behavior are checked with the normal binary; crash injection belongs only to the separately built diagnostic binary.",
+      "cases": ["verify.sh"]
+    }
+  ]
+}

@@ -1,2 +1,2 @@
-[build]
-rustflags = ["-C", "target-cpu=native"]
+# Portable host and Android builds by default. Set RUSTFLAGS explicitly
+# for a machine-specific benchmark instead of shipping host instructions.

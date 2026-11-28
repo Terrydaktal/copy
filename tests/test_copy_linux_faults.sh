@@ -10,8 +10,8 @@ if [[ $EUID -ne 0 ]]; then
 	exit 1
 fi
 
-repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)
-copy_bin=$repo_root/target/release/copy-rs
+repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+copy_bin=${COPY_RS_COPY_BIN:-$repo_root/target/release/copy-rs}
 work=$(mktemp -d /tmp/copy-rs-linux-faults.XXXXXX)
 image=$work/fs.img
 mountpoint=$work/mnt

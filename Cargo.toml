@@ -10,7 +10,7 @@ jemalloc = ["dep:jemallocator"]
 diagnostic-hooks = []
 
 [dependencies]
-fsx = { workspace = true, features = ["terminal"] }
+fsx = { git = "https://github.com/Terrydaktal/fsx-core.git", rev = "947de5532837bda503e815e3a43cc5010b08d53e", default-features = false, features = ["terminal"] }
 filetime = "0.2"
 sha2 = "0.10"
 jemallocator = { version = "0.5", optional = true }
@@ -20,3 +20,26 @@ rayon = "1.10"
 regex = "1"
 rustc-hash = "2"
 tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"
+incremental = false
+debug = 0
+debug-assertions = false
+overflow-checks = true
+
+[profile.diagnostic]
+inherits = "release"
+debug = 2
+strip = "none"
+lto = "thin"
+codegen-units = 16
+
+[profile.release-symbols]
+inherits = "release"
+debug = 2
+strip = "none"

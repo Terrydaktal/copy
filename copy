@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Cargo owns fingerprinting (including removed files and build-script inputs)
+# and finding the binary when the caller configures a custom target directory.
+# Running from the caller's working directory preserves relative operands.
+script_path=$(readlink -f -- "${BASH_SOURCE[0]}")
+repo_root=$(dirname -- "${script_path:?}")
+exec cargo run --quiet --locked --release --manifest-path "$repo_root/Cargo.toml" --bin copy-rs -- "$@"

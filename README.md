@@ -16,12 +16,20 @@ symlinks at the container path are rejected.
 - Rust toolchain (`cargo`)
 - `rsync` (used for remote endpoints and privileged transfers)
 
+Copy is an independent Cargo package. Its only shared application dependency
+is the `fsx` library with the `terminal` feature; Copy does not link SQLite,
+contact a search daemon, or read a search index. Cargo fetches
+[fsx-core](https://github.com/Terrydaktal/fsx-core) at the revision pinned
+in `Cargo.toml` and `Cargo.lock`. Local builds and CI use the same pin;
+neither requires a sibling checkout or a machine-specific Git configuration.
+
 ## Project Structure
 
 ```text
 copy/
 ├── .gitignore
-├── Cargo.toml
+├── Cargo.toml, Cargo.lock # standalone package, profiles and pinned dependencies
+├── build.rs              # stamps application revision and dirty state
 ├── copy                  # launcher script (builds + runs Rust binary)
 ├── README.md
 ├── src/
@@ -33,8 +41,11 @@ copy/
 │   ├── cli.rs             # argument parsing and help
 │   └── runtime.rs         # media detection, worker and writeback limits
 └── tests/
-    ├── test_cli_matrix.py
-    └── test_copy_cli.py
+    ├── verify.sh, coverage.sh       # local release/diagnostic gate and coverage
+    ├── test_standalone.py           # Copy executable's own Git identity
+    ├── test_cli_matrix.py, test_copy_cli.py
+    ├── test_copy_journal.py, test_copy_faults.py
+    └── test_remote_ssh.py, test_copy_linux_faults.sh
 ```
 
 ## Command
@@ -43,10 +54,11 @@ copy/
 ./copy [OPTIONS] [--preview] [--preview-lite] SOURCE DESTINATION
 ```
 
-All binaries expose a machine-readable identity for incident reports:
+For incident reports this prints Copy's own package and Git revision (also
+recorded by operation journals), not the revision of the shared library:
 
 ```bash
-./copy-rs --build-info
+./copy --build-info
 ```
 
 - Default mode: copy
@@ -204,20 +216,22 @@ Focused verification requirements (owner: Copy operation lifecycle):
 | JOURNAL-SUCCESS-INDEPENDENT | A successful later copy removes only its own journal, without resolving unrelated older operations. |
 
 Cases live in `tests/test_copy_journal.py` and the journal module's Rust tests.
-CI runs the black-box suite against both its diagnostic and production release
-artifacts. Run the production suite from the workspace root with:
+The local verification gate runs the black-box suite against both diagnostic
+and production artifacts. Run just the journal suite from this repository:
 
 ```sh
 COPY_RS_COPY_BIN="$PWD/target/release/copy-rs" \
-  python3 -m unittest discover -s tools/copy/tests -p test_copy_journal.py -v
+  python3 -B -m unittest discover -s tests -p test_copy_journal.py -v
 ```
 
 ## Performance Build Settings
 
-- `copy` builds and runs `../../target/release/copy-rs` by default.
+- The development launcher asks Cargo for the up-to-date locked release
+  artifact and runs it in the caller's working directory. For normal use,
+  invoke the built binary directly to avoid Cargo startup overhead.
 - Release profile uses aggressive optimization (`opt-level=3`, `lto=fat`, `codegen-units=1`, stripped symbols)
   with unwinding enabled so transfer cleanup can return errors rather than aborting the process.
-- The workspace release build does not require host-specific `target-cpu=native` tuning, keeping artifacts portable.
+- No host-specific `target-cpu=native` tuning is applied by default.
 
 ## Runtime Behavior
 
@@ -239,10 +253,15 @@ filesystem facts.
 ## Build
 
 ```bash
-cargo build --release
+cargo build --locked --release
 ```
 
-The launcher `./copy` auto-builds the workspace binary at `../../target/release/copy-rs` when needed.
+The executable is `target/release/copy-rs` by default. Build with
+`--profile release-symbols` for an optimized unstripped artifact, or
+`--profile diagnostic --features diagnostic-hooks` for fault injection.
+The normal release excludes those hooks. For Android, check the standalone
+dependency graph with `cargo check --locked --no-default-features --target
+aarch64-linux-android`; use an Android NDK linker when building the executable.
 
 ## Test
 
@@ -253,13 +272,16 @@ and retain the copy/move collision and overwrite decisions. It runs in the
 existing CLI suite against both production and diagnostic builds.
 
 ```bash
-python3 -m unittest discover -s tools/copy/tests -v
+tests/verify.sh
 ```
 
 This includes real localhost SSH/rsync round trips, process-level signal tests, every hard-crash
 journal/publication boundary, corruption checks, and adversarial mutation between preview,
-preflight, execution, and publication. `tests/coverage.sh` records workspace LCOV output and makes
-CI enforce measured line and branch floors. Tests that genuinely need authority remain explicit
+preflight, execution, and publication. The unprivileged verification gate
+requires Python 3, jq, rsync and OpenSSH client/server; it uses private
+fixtures. `tests/coverage.sh` records Copy-only LCOV output and enforces the
+configured line and branch floors with nightly Rust and cargo-llvm-cov.
+Tests that genuinely need authority remain explicit
 opt-ins: run `COPY_RS_RUN_SUDO_TEST=1` in an interactive terminal for the real `sudo` path. Run the
 isolated loopback-filesystem harness as root with `COPY_RS_RUN_ROOT_FAULT_TESTS=1` for ENOSPC,
 read-only, and removed-device failures. The harness only creates a temporary image and loop mount

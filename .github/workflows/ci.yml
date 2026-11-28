@@ -1,0 +1,24 @@
+name: Verify Copy
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  standalone:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Install isolated SSH transfer prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y rsync openssh-server
+          sudo install -d -m 0755 /run/sshd
+      - name: Locked release, diagnostic and unprivileged transfer gates
+        run: tests/verify.sh
+      - name: Android standalone cross-check
+        run: cargo check --locked --target aarch64-linux-android --no-default-features

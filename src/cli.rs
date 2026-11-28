@@ -261,10 +261,7 @@ pub(crate) fn parse_args() -> Result<CliArgs, i32> {
         }
     }
     if argv.iter().any(|arg| arg == "--build-info") {
-        fsx::build_info::print_json(fsx::build_info::current(
-            env!("CARGO_PKG_NAME"),
-            env!("CARGO_PKG_VERSION"),
-        ));
+        fsx::build_info::print_json(crate::build_info());
         return Err(0);
     }
     let mut i = 0usize;

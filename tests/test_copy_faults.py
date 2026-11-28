@@ -2,6 +2,7 @@
 """Process and fault-injection coverage for copy's durability boundaries."""
 
 import os
+import json
 import shutil
 import signal
 import subprocess
@@ -12,11 +13,11 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DIAGNOSTIC_BIN = ROOT.parents[1] / "target" / "diagnostic" / "copy-rs"
+DEFAULT_DIAGNOSTIC_BIN = ROOT / "target" / "diagnostic" / "copy-rs"
 COPY_BIN = Path(
     os.environ.get(
         "COPY_RS_COPY_BIN",
-        DEFAULT_DIAGNOSTIC_BIN if DEFAULT_DIAGNOSTIC_BIN.exists() else ROOT / "copy",
+        DEFAULT_DIAGNOSTIC_BIN,
     )
 )
 
@@ -52,6 +53,8 @@ class CopyFaultIntegrationTests(unittest.TestCase):
                 self.assertEqual(len(journals), 1)
                 contents = journals[0].read_text(encoding="utf-8")
                 self.assertIn(f"state={boundary}", contents)
+                info = json.loads(subprocess.check_output([COPY_BIN, "--build-info"], text=True, timeout=5))
+                self.assertIn(f"build_git_sha={info['git_sha']}\n", contents)
                 self.assertEqual(destination.exists(), boundary in ("published", "complete"))
 
     def test_hard_crash_retains_failed_journal_boundary(self):

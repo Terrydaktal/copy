@@ -60,11 +60,7 @@ impl TransferJournal {
         if let Some(starttime) = record::process_starttime(std::process::id()) {
             writeln!(file, "owner_starttime={starttime}")?;
         }
-        writeln!(
-            file,
-            "build_git_sha={}",
-            fsx::build_info::current(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")).git_sha
-        )?;
+        writeln!(file, "build_git_sha={}", crate::build_info().git_sha)?;
         writeln!(file, "started_unix_ms={}", timestamp / 1_000_000)?;
         writeln!(file, "mode={}", mode.word())?;
         for source in sources {
