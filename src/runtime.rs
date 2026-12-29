@@ -4,10 +4,10 @@
 //! execution, telemetry, and terminal output live in their own modules.
 
 use crate::domain::{InflightWriteLimiter, InflightWritePermit, MediaKind};
+use fsx::storage::endpoint_device as device_id;
 use std::env;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Once};
 use std::thread;
 
@@ -27,96 +27,68 @@ pub(crate) fn option_u64_saturating_add(a: Option<u64>, b: Option<u64>) -> Optio
     }
 }
 
+fn transfer_kind(kind: fsx::storage::StorageKind) -> MediaKind {
+    use fsx::storage::StorageKind;
+    match kind {
+        StorageKind::Hdd => MediaKind::Hdd,
+        StorageKind::Nvme => MediaKind::Nvme,
+        StorageKind::Ssd | StorageKind::Unknown => MediaKind::Other,
+    }
+}
+
 pub(crate) fn dev_media_kind(path: &Path) -> MediaKind {
-    device_id(path)
-        .map(media_kind_for_device)
-        .unwrap_or(MediaKind::Other)
+    device_id(path).map_or(MediaKind::Other, |dev| {
+        transfer_kind(fsx::storage::for_device_at(path, dev))
+    })
+}
+
+// Copy owns its global transfer pool and ordered manifest walker. Only
+// directory enumeration on a spindle should bypass the pool.
+pub(crate) fn scan_walk(path: &Path) -> jwalk::WalkDir {
+    scan_walk_with_timeout(path, std::time::Duration::from_secs(1))
+}
+
+pub(crate) fn scan_walk_with_timeout(
+    path: &Path,
+    busy_timeout: std::time::Duration,
+) -> jwalk::WalkDir {
+    let parallelism = if dev_media_kind(path) == MediaKind::Hdd {
+        jwalk::Parallelism::Serial
+    } else {
+        jwalk::Parallelism::RayonDefaultPool { busy_timeout }
+    };
+    jwalk::WalkDir::new(path)
+        .sort(false)
+        .skip_hidden(false)
+        .parallelism(parallelism)
 }
 
 pub(crate) fn batch_media_kind<'a>(paths: impl Iterator<Item = &'a Path>) -> MediaKind {
-    combine_devices(paths.map(device_id), media_kind_for_device)
+    combine_devices(paths.map(|path| (path, device_id(path))), |path, dev| {
+        transfer_kind(fsx::storage::for_device_at(path, dev))
+    })
 }
 
-fn combine_devices(
-    devices: impl Iterator<Item = Option<u64>>,
-    mut probe: impl FnMut(u64) -> MediaKind,
+fn combine_devices<'a>(
+    devices: impl Iterator<Item = (&'a Path, Option<u64>)>,
+    mut probe: impl FnMut(&Path, u64) -> MediaKind,
 ) -> MediaKind {
     let mut seen = rustc_hash::FxHashSet::default();
     let mut combined = MediaKind::Nvme;
-    for device in devices {
+    for (path, device) in devices {
         if seen.insert(device) {
-            combined =
-                transfer_media_kind(combined, device.map(&mut probe).unwrap_or(MediaKind::Other));
+            combined = transfer_media_kind(
+                combined,
+                device
+                    .map(|dev| probe(path, dev))
+                    .unwrap_or(MediaKind::Other),
+            );
             if combined == MediaKind::Hdd {
                 break;
             }
         }
     }
     combined
-}
-
-fn media_kind_for_device(device: u64) -> MediaKind {
-    let sys_link = PathBuf::from(format!(
-        "/sys/dev/block/{}:{}",
-        nix::libc::major(device),
-        nix::libc::minor(device)
-    ));
-    let canonical = match fs::canonicalize(&sys_link) {
-        Ok(path) => path,
-        Err(_) => return MediaKind::Other,
-    };
-
-    let mut rotational = None;
-    let mut saw_nvme = false;
-    for ancestor in canonical.ancestors() {
-        if let Some(name) = ancestor.file_name() {
-            let name = name.to_string_lossy();
-            if name.starts_with("nvme") {
-                saw_nvme = true;
-            }
-            let queue = Path::new("/sys/class/block")
-                .join(name.as_ref())
-                .join("queue/rotational");
-            if let Ok(value) = fs::read_to_string(queue) {
-                match value.trim() {
-                    "0" => {
-                        rotational = Some(false);
-                        if name.starts_with("nvme") {
-                            saw_nvme = true;
-                        }
-                        break;
-                    }
-                    "1" => {
-                        rotational = Some(true);
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    match rotational {
-        Some(true) => MediaKind::Hdd,
-        Some(false) if saw_nvme => MediaKind::Nvme,
-        Some(false) => MediaKind::Other,
-        None if canonical.to_string_lossy().contains("/nvme") => MediaKind::Nvme,
-        _ => MediaKind::Other,
-    }
-}
-
-fn device_id(path: &Path) -> Option<u64> {
-    let mut probe = path;
-    let metadata = loop {
-        if let Ok(metadata) = fs::metadata(probe) {
-            break metadata;
-        }
-        probe = match probe.parent() {
-            Some(parent) if parent != probe => parent,
-            _ => return None,
-        };
-    };
-    Some(metadata.dev())
 }
 
 /// Return a stable, path-independent key for the source/destination device pair.
@@ -264,8 +236,10 @@ mod tests {
     fn batch_device_media_probes_distinct_devices_once_and_preserves_unknowns() {
         let mut probes = Vec::new();
         let media = combine_devices(
-            [Some(1), Some(1), Some(2), None, Some(2), None].into_iter(),
-            |dev| {
+            [Some(1), Some(1), Some(2), None, Some(2), None]
+                .into_iter()
+                .map(|dev| (Path::new("."), dev)),
+            |_, dev| {
                 probes.push(dev);
                 MediaKind::Nvme
             },
@@ -273,8 +247,10 @@ mod tests {
         assert_eq!(probes, [1, 2]);
         assert_eq!(media, MediaKind::Other);
         let media = combine_devices(
-            [Some(1), None, Some(2), Some(3)].into_iter(),
-            |id| match id {
+            [Some(1), None, Some(2), Some(3)]
+                .into_iter()
+                .map(|dev| (Path::new("."), dev)),
+            |_, id| match id {
                 1 => MediaKind::Nvme,
                 2 => MediaKind::Hdd,
                 _ => panic!("no need to probe after the most conservative drive"),

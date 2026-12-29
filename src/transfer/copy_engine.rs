@@ -7,7 +7,6 @@ use crate::domain::{ManifestDirTimeEntry, MediaKind};
 use crate::plan::map_dir_dest_relative_path;
 use crate::runtime::copy_chunk_bytes_for_file;
 use filetime::{set_file_times, FileTime};
-use jwalk::WalkDir;
 use sha2::{Digest, Sha256};
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File, OpenOptions};
@@ -1127,11 +1126,7 @@ pub(crate) fn preserve_directory_times_tree(
     }
 
     let mut dirs: Vec<(PathBuf, FileTime, FileTime)> = Vec::new();
-    for entry in WalkDir::new(src_root)
-        .sort(false)
-        .skip_hidden(false)
-        .into_iter()
-    {
+    for entry in crate::runtime::scan_walk(src_root) {
         let entry = entry.map_err(|err| io::Error::other(err.to_string()))?;
         if !entry.file_type().is_dir() {
             continue;

@@ -147,6 +147,7 @@ runs the remote CLI tests against production and diagnostic artifacts.
 - Preview is always done in Rust using `jwalk` traversal + `rayon` parallel comparison.
 - Local, non-elevated copy, move, and sync operations use the Rust backend.
 - The Rust backend tunes worker count, buffering, and writeback pacing for NVMe, HDD, and other media.
+- Local directory scans use the shared fsx storage detector and walk rotational disks serially, including Btrfs on LUKS. Transfer concurrency is tuned separately.
 - Remote endpoints and `--sudo` force the rsync backend.
 - Local operands stay as raw OS paths through argument parsing and resolution, so non-UTF-8
   filenames are preserved. Remote endpoint syntax remains UTF-8 text by definition.

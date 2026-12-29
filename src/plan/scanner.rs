@@ -11,7 +11,7 @@ use crate::plan::{
     classify_file_relation, realpath_allow_missing, regular_file_collision_change,
     regular_file_relation_change,
 };
-use crate::runtime::{dev_media_kind, symlink_targets_equal};
+use crate::runtime::{dev_media_kind, scan_walk, symlink_targets_equal};
 use filetime::FileTime;
 use jwalk::WalkDir;
 use rayon::prelude::*;
@@ -49,9 +49,7 @@ pub(crate) fn count_tree_any(path: &Path, include_root_dir: bool) -> TreeCounts 
         dirs: u64::from(include_root_dir),
         ..TreeCounts::default()
     };
-    for entry in WalkDir::new(path)
-        .sort(false)
-        .skip_hidden(false)
+    for entry in scan_walk(path)
         .into_iter()
         .filter_map(Result::ok)
         .filter(|entry| entry.depth() > 0)
@@ -98,9 +96,7 @@ pub(crate) fn destination_uncollided_files(
     if !destination_root.is_dir() {
         return 0;
     }
-    WalkDir::new(destination_root)
-        .sort(false)
-        .skip_hidden(false)
+    scan_walk(destination_root)
         .into_iter()
         .flatten()
         .filter(|entry| {
@@ -160,11 +156,7 @@ pub(crate) fn build_destination_index(destination_root: &Path) -> DestinationInd
     let mut entries: FxHashMap<String, DestinationEntry> = FxHashMap::default();
     let mut complete = true;
 
-    for result in WalkDir::new(destination_root)
-        .sort(false)
-        .skip_hidden(false)
-        .into_iter()
-    {
+    for result in scan_walk(destination_root) {
         let ent = match result {
             Ok(ent) => ent,
             Err(_) => {
@@ -439,12 +431,7 @@ pub(crate) fn pre_scan_new_tree_lite(
         );
     }
 
-    let walker = WalkDir::new(src_root)
-        .sort(false)
-        .skip_hidden(false)
-        .parallelism(jwalk::Parallelism::RayonDefaultPool {
-            busy_timeout: Duration::from_secs(1),
-        });
+    let walker = scan_walk(src_root);
     let mut files = 0u64;
     let mut dirs = u64::from(include_root);
     let mut scan_complete = true;
@@ -861,7 +848,8 @@ pub(crate) fn pre_scan_directory(
     let can_parallel_scans = !destination_missing
         && src_dev.is_some()
         && dst_dev.is_some()
-        && (src_dev != dst_dev
+        && ((src_dev != dst_dev
+            && !(source_media == MediaKind::Hdd && destination_media == MediaKind::Hdd))
             || (source_media == MediaKind::Nvme && destination_media == MediaKind::Nvme));
     let (mut dirs, files, mut dir_times, source_scan_complete, destination_index): (
         Vec<ScannedDirEntry>,

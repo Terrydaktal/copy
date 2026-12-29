@@ -10,13 +10,11 @@ use crate::plan::{
     rel_matches_prefix,
 };
 use crate::runtime::symlink_targets_equal;
-use jwalk::WalkDir;
 use rustc_hash::FxHashMap;
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 fn path_was_removed_or_replaced(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(nix::libc::ENOTDIR)
@@ -552,14 +550,7 @@ pub(crate) fn prune_move_source_duplicates(
                 return removed;
             }
 
-            for ent in WalkDir::new(src_root)
-                .sort(false)
-                .skip_hidden(false)
-                .parallelism(jwalk::Parallelism::RayonDefaultPool {
-                    busy_timeout: Duration::from_secs(0),
-                })
-                .into_iter()
-            {
+            for ent in crate::runtime::scan_walk_with_timeout(src_root, std::time::Duration::ZERO) {
                 let ent = match ent {
                     Ok(ent) => ent,
                     Err(_) => {
