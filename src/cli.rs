@@ -41,6 +41,7 @@ pub(crate) fn usage() {
     );
     eprintln!("       copy --history [OPERATION_ID]");
     eprintln!("       copy --acknowledge OPERATION_ID");
+    eprintln!("       copy --version | -V");
 }
 
 fn set_merge_collision_policy(args: &mut CliArgs, policy: MergeCollisionPolicy) -> Result<(), i32> {
@@ -84,6 +85,7 @@ pub(crate) fn print_help() {
     println!();
     println!("options:");
     println!("  -h, --help            show this help message and exit");
+    println!("  -V, --version         print the application version and exit (standalone)");
     println!("  --build-info          print machine-readable build identity and exit");
     println!("  -m, --move            Move mode: transfer then remove source data (equivalent to move behavior).");
     println!("  -s, --sudo            Run privileged transfer commands through sudo");

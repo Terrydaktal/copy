@@ -2,6 +2,21 @@
   "owner": "copy",
   "requirements": [
     {
+      "id": "COPY-APP-VERSION",
+      "contract": "The compiled --version, -V, ELF metadata and --build-info identify the same Copy version; transfer operands retain their meaning.",
+      "cases": ["test_standalone.StandaloneContract.test_release_version_matches_app_history_and_embedded_metadata", "test_standalone.StandaloneContract.test_version_as_transfer_operand_is_not_a_version_request"]
+    },
+    {
+      "id": "COPY-PREVIEW-CONTRACT",
+      "contract": "The rendered preview, counts, plan, invalid modes and fixture postconditions are checked independently across the generated option matrix.",
+      "cases": ["output_contract.test_copy_preview.CopyPreviewContractTests"]
+    },
+    {
+      "id": "COPY-DIAGNOSTIC-OVERHEAD",
+      "contract": "The reviewed preview workload remains within the release-relative diagnostic overhead budget and release binaries contain no diagnostic hooks.",
+      "cases": ["tools/build/diagnostic-overhead.py"]
+    },
+    {
       "id": "COPY-STANDALONE",
       "contract": "The binary reports its own package/revision and does not need to be launched from its repository.",
       "cases": ["test_standalone.StandaloneContract.test_build_identity_from_another_working_directory"]

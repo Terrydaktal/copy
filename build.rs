@@ -1,3 +1,6 @@
+#[path = "build-support/app_version.rs"]
+mod app_version;
+
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,6 +16,7 @@ fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
 }
 
 fn main() {
+    app_version::emit(".", "rust:.");
     let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     for path in ["src", "Cargo.toml", "Cargo.lock", "build.rs"] {
         println!("cargo:rerun-if-changed={path}");

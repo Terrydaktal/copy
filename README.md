@@ -29,7 +29,9 @@ neither requires a sibling checkout or a machine-specific Git configuration.
 copy/
 ├── .gitignore
 ├── Cargo.toml, Cargo.lock # standalone package, profiles and pinned dependencies
-├── build.rs              # stamps application revision and dirty state
+├── APP-VERSION           # tracked version epoch for Copy's own full Git history
+├── build-support/        # canonical version allocator and embedded metadata helpers
+├── build.rs              # stamps application version, revision and dirty state
 ├── copy                  # launcher script (builds + runs Rust binary)
 ├── README.md
 ├── src/
@@ -40,9 +42,11 @@ copy/
 │   ├── transfer/         # Rust I/O, rsync, cleanup, backup, telemetry
 │   ├── cli.rs             # argument parsing and help
 │   └── runtime.rs         # media detection, worker and writeback limits
+├── tools/build/          # release-vs-diagnostic overhead smoke test and budget
 └── tests/
     ├── verify.sh, coverage.sh       # local release/diagnostic gate and coverage
-    ├── test_standalone.py           # Copy executable's own Git identity
+    ├── test_standalone.py           # binary version, ELF metadata and Git identity
+    ├── output_contract/             # 31 black-box preview cases, generator, oracle, golden
     ├── test_cli_matrix.py, test_copy_cli.py
     ├── test_copy_journal.py, test_copy_faults.py
     └── test_remote_ssh.py, test_copy_linux_faults.sh
@@ -54,6 +58,7 @@ copy/
 ./copy [OPTIONS] [--preview] [--preview-lite] SOURCE DESTINATION
 ```
 
+Use `./copy --version` (or `-V`) to print the compiled application version.
 For incident reports this prints Copy's own package and Git revision (also
 recorded by operation journals), not the revision of the shared library:
 
@@ -253,6 +258,14 @@ filesystem facts.
 
 ## Build
 
+Use a full Git clone (not a shallow checkout or a source-only tarball), Rust,
+and Python 3.11 or later. The build uses the canonical helpers from
+`version/build-support` to combine the tracked `APP-VERSION` epoch, Copy's
+own commit count, and a local build counter in the ignored `.app-version/`
+directory. The deployed binary does not need Git or Python to report its
+version. The version shown by `--version` is also reported by `--build-info`
+and embedded in the ELF `.program_metadata` section.
+
 ```bash
 cargo build --locked --release
 ```
@@ -279,8 +292,21 @@ tests/verify.sh
 This includes real localhost SSH/rsync round trips, process-level signal tests, every hard-crash
 journal/publication boundary, corruption checks, and adversarial mutation between preview,
 preflight, execution, and publication. The unprivileged verification gate
-requires Python 3, jq, rsync and OpenSSH client/server; it uses private
-fixtures. `tests/coverage.sh` records Copy-only LCOV output and enforces the
+requires Python 3.11+, jq, objcopy, rsync and OpenSSH client/server; it uses private
+fixtures. Both artifacts run the 31 preview contracts in `tests/output_contract/`,
+including the generated command families, independent filesystem oracle and
+reviewed text snapshot. To run just this suite on the default release binary:
+
+```bash
+python3 -B -m unittest discover -s tests/output_contract -v
+```
+
+After building both artifacts, `python3 tools/build/diagnostic-overhead.py`
+checks the reviewed release-vs-diagnostic timing budget on a 32-file preview
+and verifies that only the diagnostic binary contains the crash hook. This
+smoke benchmark is not a transfer-throughput test.
+
+`tests/coverage.sh` records Copy-only LCOV output and enforces the
 configured line and branch floors with nightly Rust and cargo-llvm-cov.
 Tests that genuinely need authority remain explicit
 opt-ins: run `COPY_RS_RUN_SUDO_TEST=1` in an interactive terminal for the real `sudo` path. Run the

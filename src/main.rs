@@ -1,5 +1,12 @@
 use std::any::Any;
 
+mod app_version_runtime {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/build-support/app_version_runtime.rs"
+    ));
+}
+
 fn is_broken_pipe_panic(payload: &Box<dyn Any + Send>) -> bool {
     payload
         .downcast_ref::<String>()
@@ -10,6 +17,7 @@ fn is_broken_pipe_panic(payload: &Box<dyn Any + Send>) -> bool {
 }
 
 fn main() {
+    app_version_runtime::handle_cli();
     let result = std::panic::catch_unwind(copy_rs::run);
     match result {
         Ok(code) => std::process::exit(code),
