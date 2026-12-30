@@ -11,9 +11,8 @@ use crate::plan::{
     classify_file_relation, realpath_allow_missing, regular_file_collision_change,
     regular_file_relation_change,
 };
-use crate::runtime::{dev_media_kind, scan_walk, symlink_targets_equal};
+use crate::runtime::{dev_media_kind, symlink_targets_equal};
 use filetime::FileTime;
-use jwalk::WalkDir;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::ffi::{OsStr, OsString};
@@ -21,7 +20,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 #[derive(Default, Clone, Copy)]
 pub(crate) struct TreeCounts {
@@ -45,28 +44,37 @@ pub(crate) fn count_tree_any(path: &Path, include_root_dir: bool) -> TreeCounts 
     if root_snapshot.kind != fsx::EntryKind::Directory {
         return TreeCounts::default();
     }
-    let mut counts = TreeCounts {
-        dirs: u64::from(include_root_dir),
-        ..TreeCounts::default()
-    };
-    for entry in scan_walk(path)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.depth() > 0)
-    {
-        let file_type = entry.file_type();
-        if file_type.is_dir() {
-            counts.dirs = counts.dirs.saturating_add(1);
-        } else if file_type.is_file() {
-            counts.files = counts.files.saturating_add(1);
-            if let Ok(meta) = entry.metadata() {
-                counts.bytes = counts
-                    .bytes
-                    .saturating_add(fsx::metadata::logical_size(&meta));
-            }
-        }
-    }
+    let mut counts = count_files_under(path, None);
+    counts.dirs = counts.dirs.saturating_add(u64::from(include_root_dir));
     counts
+}
+
+fn count_files_under(root: &Path, excluded: Option<&FxHashSet<OsString>>) -> TreeCounts {
+    let totals = std::sync::Mutex::new(TreeCounts::default());
+    let threads = fsx::storage::Workload::Metadata.for_path(root);
+    fsx::discovery::adaptive_tasks(
+        root.to_owned(),
+        threads,
+        |_| false,
+        |dir, stack| {
+            let mut local = TreeCounts::default();
+            let before = stack.len();
+            let _ = fsx::scan::walk::read_files(dir, true, stack, |name, size| {
+                if excluded
+                    .is_some_and(|names| size.is_none() || (dir == root && names.contains(name)))
+                {
+                    return;
+                }
+                local.files = local.files.saturating_add(1);
+                local.bytes = local.bytes.saturating_add(size.unwrap_or(0));
+            });
+            let mut total = totals.lock().unwrap();
+            total.dirs = total.dirs.saturating_add((stack.len() - before) as u64);
+            total.files = total.files.saturating_add(local.files);
+            total.bytes = total.bytes.saturating_add(local.bytes);
+        },
+    );
+    totals.into_inner().unwrap()
 }
 
 pub(crate) fn top_level_rel_component(rel: &str) -> Option<&str> {
@@ -96,18 +104,7 @@ pub(crate) fn destination_uncollided_files(
     if !destination_root.is_dir() {
         return 0;
     }
-    scan_walk(destination_root)
-        .into_iter()
-        .flatten()
-        .filter(|entry| {
-            entry.depth() > 0
-                && entry.file_type().is_file()
-                && (entry.depth() != 1 || !source_names.contains(entry.file_name()))
-                // Like the full index, do not count entries that vanished or
-                // whose metadata could not be read during enumeration.
-                && entry.metadata().or_else(|_| fs::symlink_metadata(entry.path())).is_ok()
-        })
-        .count() as u64
+    count_files_under(destination_root, Some(source_names)).files
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -148,102 +145,139 @@ impl DestinationIndex {
     }
 }
 
+// Both source and destination scans fail closed on missing identities,
+// unsupported file types or partial enumeration. Publish one batch per directory.
+fn scan_plan<B: Default + Send>(
+    root: &Path,
+    threads: usize,
+    exclude: Option<&str>,
+    capture_times: bool,
+    collect: impl Fn(&mut B, PathBuf, PathBuf, fsx::MetadataSnapshot) -> bool + Sync,
+    merge: impl Fn(&mut B, B) + Sync,
+) -> (B, Vec<ManifestDirTimeEntry>, bool) {
+    use fsx::scan::walk::{read_for_metadata, Action};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    };
+    let output = Mutex::new((B::default(), Vec::new()));
+    let complete = AtomicBool::new(true);
+    fsx::discovery::adaptive_tasks(
+        root.to_owned(),
+        threads,
+        |_| false,
+        |dir, pending| {
+            // Reading the directory can update atime. Capture it before enumeration.
+            let times = if capture_times {
+                let Ok(meta) = dir.symlink_metadata() else {
+                    complete.store(false, Ordering::Relaxed);
+                    return;
+                };
+                if !meta.is_dir() {
+                    complete.store(false, Ordering::Relaxed);
+                    return;
+                }
+                let relative_path = dir.strip_prefix(root).unwrap().to_owned();
+                Some(ManifestDirTimeEntry {
+                    rel: lossless_rel(&relative_path),
+                    relative_path,
+                    atime: FileTime::from_last_access_time(&meta),
+                    mtime: FileTime::from_last_modification_time(&meta),
+                })
+            } else {
+                None
+            };
+            let mut batch = B::default();
+            let mut ok = true;
+            let result = read_for_metadata(dir, |entry| {
+                let path = entry.path();
+                let relative_path = path.strip_prefix(root).unwrap().to_owned();
+                if exclude.is_some_and(|prefix| {
+                    rel_matches_prefix(&display_rel_path(&relative_path), prefix)
+                }) {
+                    return Ok(Action::Skip);
+                }
+                let Ok((meta, _)) = entry.metadata() else {
+                    ok = false;
+                    return Ok(Action::Skip);
+                };
+                if meta.kind == fsx::EntryKind::Other
+                    || meta.device.is_none()
+                    || meta.inode.is_none()
+                    || meta.links.is_none()
+                {
+                    ok = false;
+                    return Ok(Action::Skip);
+                }
+                if meta.kind.is_dir() {
+                    pending.push(path.clone());
+                }
+                ok &= collect(&mut batch, path, relative_path, meta);
+                Ok(Action::Visit)
+            });
+            if !ok || !matches!(result, Ok(true)) {
+                complete.store(false, Ordering::Relaxed);
+            }
+            let mut out = output.lock().unwrap();
+            merge(&mut out.0, batch);
+            if let Some(time) = times {
+                out.1.push(time);
+            }
+        },
+    );
+    let (batch, times) = output.into_inner().unwrap();
+    (batch, times, complete.into_inner())
+}
+
 pub(crate) fn build_destination_index(destination_root: &Path) -> DestinationIndex {
-    if !destination_root.is_dir() {
-        return DestinationIndex::default();
-    }
-
-    let mut entries: FxHashMap<String, DestinationEntry> = FxHashMap::default();
-    let mut complete = true;
-
-    for result in scan_walk(destination_root) {
-        let ent = match result {
-            Ok(ent) => ent,
-            Err(_) => {
-                complete = false;
-                continue;
+    match destination_root.symlink_metadata() {
+        Ok(meta) if !meta.is_dir() => return DestinationIndex::default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DestinationIndex::default(),
+        Err(_) => {
+            return DestinationIndex {
+                complete: false,
+                ..Default::default()
             }
-        };
-        let relative_path = match ent.path().strip_prefix(destination_root) {
-            Ok(relative_path) => relative_path.to_path_buf(),
-            Err(_) => {
-                complete = false;
-                continue;
-            }
-        };
-        if relative_path.as_os_str().is_empty() {
-            continue;
         }
-        let rel = lossless_rel(&relative_path);
-
-        let fty = ent.file_type();
-        if fty.is_file() {
-            let metadata = match ent.metadata().or_else(|_| fs::symlink_metadata(ent.path())) {
-                Ok(metadata) => metadata,
-                Err(_) => {
-                    complete = false;
-                    continue;
+        _ => (),
+    }
+    let threads = fsx::storage::Workload::Metadata.for_path(destination_root);
+    let (entries, _, complete) = scan_plan(
+        destination_root,
+        threads,
+        None,
+        false,
+        |entries: &mut FxHashMap<String, DestinationEntry>, path, relative_path, meta| {
+            let (kind, size, mtime, link_target) = match meta.kind {
+                fsx::EntryKind::Directory => (DestinationKind::Directory, 0, meta.modified, None),
+                fsx::EntryKind::File => (
+                    DestinationKind::Regular,
+                    meta.logical_size,
+                    meta.modified,
+                    None,
+                ),
+                fsx::EntryKind::Symlink => {
+                    (DestinationKind::Symlink, 0, None, fs::read_link(path).ok())
                 }
+                fsx::EntryKind::Other => return false,
             };
-            let size = metadata.len();
-            let mtime = metadata.modified().ok();
+            let valid = kind != DestinationKind::Symlink || link_target.is_some();
             entries.insert(
-                rel,
+                lossless_rel(&relative_path),
                 DestinationEntry {
                     relative_path,
-                    kind: DestinationKind::Regular,
+                    kind,
                     size,
-                    dev: metadata.dev(),
-                    ino: metadata.ino(),
+                    dev: meta.device.unwrap(),
+                    ino: meta.inode.unwrap(),
                     mtime,
-                    link_target: None,
-                },
-            );
-        } else if fty.is_dir() && ent.depth() > 0 {
-            let metadata = match ent.metadata().or_else(|_| fs::symlink_metadata(ent.path())) {
-                Ok(metadata) => metadata,
-                Err(_) => {
-                    complete = false;
-                    continue;
-                }
-            };
-            entries.insert(
-                rel,
-                DestinationEntry {
-                    relative_path,
-                    kind: DestinationKind::Directory,
-                    size: 0,
-                    dev: metadata.dev(),
-                    ino: metadata.ino(),
-                    mtime: metadata.modified().ok(),
-                    link_target: None,
-                },
-            );
-        } else if fty.is_symlink() {
-            let link_target = match fs::read_link(ent.path()) {
-                Ok(target) => Some(target),
-                Err(_) => {
-                    complete = false;
-                    None
-                }
-            };
-            entries.insert(
-                rel,
-                DestinationEntry {
-                    relative_path,
-                    kind: DestinationKind::Symlink,
-                    size: 0,
-                    dev: 0,
-                    ino: 0,
-                    mtime: None,
                     link_target,
                 },
             );
-        } else {
-            complete = false;
-        }
-    }
-
+            valid
+        },
+        |all, batch| all.extend(batch),
+    );
     DestinationIndex { entries, complete }
 }
 
@@ -431,80 +465,87 @@ pub(crate) fn pre_scan_new_tree_lite(
         );
     }
 
-    let walker = scan_walk(src_root);
-    let mut files = 0u64;
-    let mut dirs = u64::from(include_root);
-    let mut scan_complete = true;
-    for result in walker.into_iter() {
-        let entry = match result {
-            Ok(entry) => entry,
-            Err(_) => {
-                scan_complete = false;
-                continue;
-            }
-        };
-        if entry.depth() == 0 {
-            continue;
-        }
-        let needs_rel = exclude_rel.is_some()
-            || build_source_display_paths
-            || bounded_preview_depth
-                .map(|depth| entry.depth() <= depth + usize::from(include_root))
-                .unwrap_or(true);
-        let rel = needs_rel
-            .then(|| {
-                entry.path().strip_prefix(src_root).ok().map(|relative| {
-                    if path_components_are_utf8(relative) {
-                        normalize_rel(relative)
-                    } else {
-                        lossless_rel(relative)
+    let threads = fsx::storage::Workload::Search { default: 8 }.for_path(src_root);
+    let totals = std::sync::Mutex::new((
+        0u64,
+        u64::from(include_root),
+        true,
+        preview,
+        out.source_display_paths,
+    ));
+    fsx::discovery::adaptive_tasks(
+        (src_root.to_owned(), 0usize),
+        threads,
+        |_| false,
+        |(dir, depth), pending| {
+            use fsx::scan::walk::{self, Action};
+            let child_depth = depth + 1;
+            let needs_rel = exclude_rel.is_some()
+                || build_source_display_paths
+                || bounded_preview_depth.is_none_or(|limit| {
+                    child_depth <= limit.saturating_add(usize::from(include_root))
+                });
+            let mut files = 0u64;
+            let mut dirs = 0u64;
+            let mut visible = Vec::new();
+            let mut complete = true;
+            let result = walk::read(dir, None, |entry| {
+                let rel = needs_rel
+                    .then(|| display_rel_path(entry.path().strip_prefix(src_root).unwrap()));
+                if rel
+                    .as_deref()
+                    .zip(exclude_rel)
+                    .is_some_and(|(rel, prefix)| rel_matches_prefix(rel, prefix))
+                {
+                    return Ok(Action::Skip);
+                }
+                match entry.kind {
+                    fsx::EntryKind::Directory => {
+                        pending.push((entry.path(), child_depth));
+                        dirs += 1;
                     }
-                })
-            })
-            .flatten();
-        if rel
-            .as_deref()
-            .zip(exclude_rel)
-            .map(|(rel, prefix)| rel_matches_prefix(rel, prefix))
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let file_type = entry.file_type();
-        let is_dir = file_type.is_dir();
-        let is_symlink = file_type.is_symlink();
-        if is_dir {
-            dirs = dirs.saturating_add(1);
-        } else if !is_symlink {
-            files = files.saturating_add(1);
-        }
-        if !is_dir && !is_symlink && !file_type.is_file() {
-            scan_complete = false;
-            continue;
-        }
-        if let Some(rel) = rel {
-            let display = map_display_rel(include_root, src_base, &rel);
-            if build_source_display_paths {
-                out.source_display_paths
-                    .insert(display.trim_end_matches('/').to_string());
+                    fsx::EntryKind::File => files += 1,
+                    fsx::EntryKind::Symlink => (),
+                    fsx::EntryKind::Other => {
+                        files += 1;
+                        complete = false;
+                        return Ok(Action::Skip);
+                    }
+                }
+                if let Some(rel) = rel {
+                    visible.push((rel, entry.kind.is_dir()));
+                }
+                Ok(Action::Visit)
+            });
+            let mut total = totals.lock().unwrap();
+            total.0 = total.0.saturating_add(files);
+            total.1 = total.1.saturating_add(dirs);
+            total.2 &= complete && matches!(result, Ok(true));
+            for (rel, is_dir) in visible {
+                let display = map_display_rel(include_root, src_base, &rel);
+                if build_source_display_paths {
+                    total.4.insert(display.trim_end_matches('/').to_string());
+                }
+                insert_preview_change(
+                    &mut total.3,
+                    if is_dir {
+                        format!("{}/", display.trim_end_matches('/'))
+                    } else {
+                        display
+                    },
+                    if is_dir {
+                        ChangeKind::NewDir
+                    } else {
+                        ChangeKind::NewFile
+                    },
+                    bounded_preview_depth,
+                );
             }
-            insert_preview_change(
-                &mut preview,
-                if is_dir {
-                    format!("{}/", display.trim_end_matches('/'))
-                } else {
-                    display
-                },
-                if is_dir {
-                    ChangeKind::NewDir
-                } else {
-                    ChangeKind::NewFile
-                },
-                bounded_preview_depth,
-            );
-        }
-    }
-    out.scan_complete = scan_complete;
+        },
+    );
+    let (files, dirs, complete, preview, display_paths) = totals.into_inner().unwrap();
+    out.source_display_paths = display_paths;
+    out.scan_complete = complete;
     out.total_regular_files = Some(files);
     out.total_regular_bytes = None;
     out.total_dirs = Some(dirs);
@@ -552,243 +593,49 @@ pub(crate) fn scan_source_entries(
     parallel_directory_walk: bool,
     collect_dir_times: bool,
 ) -> SrcScanEntries {
-    if parallel_directory_walk {
-        let mut dirs = Vec::new();
-        let mut files = Vec::new();
-        let mut dir_times = Vec::new();
-        let mut scan_complete = true;
-        for result in WalkDir::new(src_root)
-            .sort(false)
-            .skip_hidden(false)
-            .parallelism(jwalk::Parallelism::RayonDefaultPool {
-                busy_timeout: Duration::from_secs(1),
-            })
-            .into_iter()
-        {
-            let entry = match result {
-                Ok(entry) => entry,
-                Err(_) => {
-                    scan_complete = false;
-                    continue;
-                }
-            };
-            if entry.read_children_error.is_some() {
-                scan_complete = false;
-            }
-            let path = entry.path();
-            let relative_path = match path.strip_prefix(src_root) {
-                Ok(rel) => rel.to_path_buf(),
-                Err(_) => {
-                    scan_complete = false;
-                    continue;
-                }
-            };
+    let threads = if parallel_directory_walk {
+        fsx::storage::Workload::Metadata.for_path(src_root)
+    } else {
+        1
+    };
+    type Batch = (Vec<ScannedDirEntry>, Vec<ScannedFileEntry>);
+    let ((dirs, files), times, complete) = scan_plan(
+        src_root,
+        threads,
+        exclude_rel,
+        collect_dir_times,
+        |batch: &mut Batch, path, relative_path, meta| {
             let rel = display_rel_path(&relative_path);
             let identity_rel = lossless_rel(&relative_path);
-            if exclude_rel
-                .map(|prefix| rel_matches_prefix(&rel, prefix))
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let meta = match fs::symlink_metadata(&path) {
-                Ok(meta) => meta,
-                Err(_) => {
-                    scan_complete = false;
-                    continue;
-                }
-            };
-            if meta.is_dir() {
-                if collect_dir_times {
-                    dir_times.push(ManifestDirTimeEntry {
-                        rel: identity_rel.clone(),
-                        relative_path: relative_path.clone(),
-                        atime: FileTime::from_last_access_time(&meta),
-                        mtime: FileTime::from_last_modification_time(&meta),
-                    });
-                }
-                if !rel.is_empty() {
-                    dirs.push(ScannedDirEntry {
-                        rel,
-                        identity_rel,
-                        relative_path,
-                    });
-                }
-            } else if meta.is_file() {
-                files.push(ScannedFileEntry {
-                    rel: rel.into(),
-                    identity_rel: identity_rel.into(),
+            if meta.kind.is_dir() {
+                batch.0.push(ScannedDirEntry {
+                    rel,
+                    identity_rel,
                     relative_path,
-                    source_path: Some(path.clone()),
-                    size: meta.len(),
-                    is_symlink: false,
-                    dev: meta.dev(),
-                    ino: meta.ino(),
-                    nlink: meta.nlink(),
-                    mtime: meta.modified().ok(),
                 });
-            } else if meta.file_type().is_symlink() {
-                files.push(ScannedFileEntry {
+            } else {
+                let is_symlink = meta.kind == fsx::EntryKind::Symlink;
+                batch.1.push(ScannedFileEntry {
                     rel: rel.into(),
                     identity_rel: identity_rel.into(),
                     relative_path,
                     source_path: Some(path),
-                    size: 0,
-                    is_symlink: true,
-                    dev: meta.dev(),
-                    ino: meta.ino(),
-                    nlink: meta.nlink(),
-                    mtime: None,
-                });
-            } else {
-                scan_complete = false;
-            }
-        }
-        return (dirs, files, dir_times, scan_complete);
-    }
-    let mut dirs: Vec<ScannedDirEntry> = Vec::new();
-    let mut files: Vec<ScannedFileEntry> = Vec::new();
-    let mut dir_times: Vec<ManifestDirTimeEntry> = Vec::new();
-
-    fn walk_source_entries(
-        src_root: &Path,
-        current: &Path,
-        current_meta: Option<fs::Metadata>,
-        rel: &str,
-        exclude_rel: Option<&str>,
-        dirs: &mut Vec<ScannedDirEntry>,
-        files: &mut Vec<ScannedFileEntry>,
-        dir_times: &mut Vec<ManifestDirTimeEntry>,
-        collect_dir_times: bool,
-    ) -> bool {
-        let mut complete = true;
-        let meta = match current_meta {
-            Some(meta) => meta,
-            None => match fs::symlink_metadata(current) {
-                Ok(m) => m,
-                Err(_) => return false,
-            },
-        };
-        let relative_path = current
-            .strip_prefix(src_root)
-            .unwrap_or(Path::new(""))
-            .to_path_buf();
-        let identity_rel = lossless_rel(&relative_path);
-        if meta.is_dir() {
-            if collect_dir_times {
-                dir_times.push(ManifestDirTimeEntry {
-                    rel: identity_rel.clone(),
-                    relative_path: relative_path.clone(),
-                    atime: FileTime::from_last_access_time(&meta),
-                    mtime: FileTime::from_last_modification_time(&meta),
+                    size: if is_symlink { 0 } else { meta.logical_size },
+                    is_symlink,
+                    dev: meta.device.unwrap(),
+                    ino: meta.inode.unwrap(),
+                    nlink: meta.links.unwrap(),
+                    mtime: if is_symlink { None } else { meta.modified },
                 });
             }
-            if !rel.is_empty() {
-                dirs.push(ScannedDirEntry {
-                    rel: rel.to_string(),
-                    identity_rel,
-                    relative_path,
-                });
-            }
-            let rd = match fs::read_dir(current) {
-                Ok(v) => v,
-                Err(_) => return false,
-            };
-            for result in rd {
-                let entry = match result {
-                    Ok(entry) => entry,
-                    Err(_) => {
-                        complete = false;
-                        continue;
-                    }
-                };
-                let child_path = entry.path();
-                let child_relative_path = child_path
-                    .strip_prefix(src_root)
-                    .unwrap_or(Path::new(""))
-                    .to_path_buf();
-                let child_name = child_path
-                    .file_name()
-                    .map(|name| display_rel_path(Path::new(name)))
-                    .unwrap_or_else(|| "<unknown>".to_string());
-                let child_rel = if rel.is_empty() {
-                    child_name.clone()
-                } else {
-                    format!("{rel}/{child_name}")
-                };
-                let child_identity_rel = lossless_rel(&child_relative_path);
-                if exclude_rel
-                    .map(|prefix| rel_matches_prefix(&child_rel, prefix))
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
-                let child_meta = match fs::symlink_metadata(&child_path) {
-                    Ok(m) => m,
-                    Err(_) => {
-                        complete = false;
-                        continue;
-                    }
-                };
-                if child_meta.is_dir() {
-                    complete &= walk_source_entries(
-                        src_root,
-                        &child_path,
-                        Some(child_meta),
-                        &child_rel,
-                        exclude_rel,
-                        dirs,
-                        files,
-                        dir_times,
-                        collect_dir_times,
-                    );
-                } else if child_meta.is_file() {
-                    files.push(ScannedFileEntry {
-                        rel: child_rel.into(),
-                        identity_rel: child_identity_rel.into(),
-                        relative_path: child_relative_path,
-                        source_path: Some(child_path.clone()),
-                        size: child_meta.len(),
-                        is_symlink: false,
-                        dev: child_meta.dev(),
-                        ino: child_meta.ino(),
-                        nlink: child_meta.nlink(),
-                        mtime: child_meta.modified().ok(),
-                    });
-                } else if child_meta.file_type().is_symlink() {
-                    files.push(ScannedFileEntry {
-                        rel: child_rel.into(),
-                        identity_rel: child_identity_rel.into(),
-                        relative_path: child_relative_path,
-                        source_path: Some(child_path),
-                        size: 0,
-                        is_symlink: true,
-                        dev: child_meta.dev(),
-                        ino: child_meta.ino(),
-                        nlink: child_meta.nlink(),
-                        mtime: None,
-                    });
-                } else {
-                    complete = false;
-                }
-            }
-        }
-        complete
-    }
-
-    let scan_complete = walk_source_entries(
-        src_root,
-        src_root,
-        None,
-        "",
-        exclude_rel,
-        &mut dirs,
-        &mut files,
-        &mut dir_times,
-        collect_dir_times,
+            true
+        },
+        |all, batch| {
+            all.0.extend(batch.0);
+            all.1.extend(batch.1);
+        },
     );
-
-    (dirs, files, dir_times, scan_complete)
+    (dirs, files, times, complete)
 }
 
 pub(crate) fn pre_scan_directory(
@@ -841,10 +688,8 @@ pub(crate) fn pre_scan_directory(
     let dst_dev = fs::metadata(&destination_root).ok().map(|m| m.dev());
     let source_media = dev_media_kind(src_root);
     let destination_media = dev_media_kind(&destination_root);
-    // Directory atime must be captured before read_dir updates it. Parallel
-    // walkers may enumerate a directory before yielding its parent entry, so
-    // use the ordered walker whenever metadata preservation is requested.
-    let parallel_source_scan = source_media != MediaKind::Hdd && !build_manifest;
+    // scan_plan captures each directory's timestamps before reading it.
+    let parallel_source_scan = source_media != MediaKind::Hdd;
     let can_parallel_scans = !destination_missing
         && src_dev.is_some()
         && dst_dev.is_some()
@@ -1111,18 +956,6 @@ pub(crate) fn pre_scan_directory(
                     (change, change)
                 } else {
                     let src_mtime = entry.mtime;
-                    let dst_exists = if let Some(idx) = dst_idx {
-                        idx.path_exists(identity_rel.as_ref())
-                    } else {
-                        fs::symlink_metadata(ensure_dst_file_relative_path(
-                            &mut dst_file,
-                            include_root,
-                            src_base,
-                            &entry.relative_path,
-                            dst_base,
-                        ))
-                        .is_ok()
-                    };
                     let dst_path = ensure_dst_file_relative_path(
                         &mut dst_file,
                         include_root,
@@ -1131,34 +964,31 @@ pub(crate) fn pre_scan_directory(
                         dst_base,
                     );
                     let dst_entry = dst_idx.and_then(|idx| idx.entries.get(identity_rel.as_ref()));
-                    let dst_is_symlink = if let Some(entry) = dst_entry {
-                        entry.kind == DestinationKind::Symlink
-                    } else {
-                        fs::symlink_metadata(dst_path)
-                            .map(|dm| dm.file_type().is_symlink())
-                            .unwrap_or(false)
-                    };
-                    let dst_size = if replace_dest_symlink && dst_is_symlink {
-                        None
-                    } else if let Some(entry) = dst_entry {
+                    let live = dst_entry
+                        .is_none()
+                        .then(|| fs::symlink_metadata(dst_path).ok())
+                        .flatten();
+                    let dst_exists = dst_idx.map_or_else(
+                        || live.is_some(),
+                        |idx| idx.path_exists(identity_rel.as_ref()),
+                    );
+                    let dst_is_symlink = dst_entry.map_or_else(
+                        || live.as_ref().is_some_and(fs::Metadata::is_symlink),
+                        |entry| entry.kind == DestinationKind::Symlink,
+                    );
+                    let dst_size = if let Some(entry) = dst_entry {
                         (entry.kind == DestinationKind::Regular).then_some(entry.size)
                     } else {
-                        match fs::symlink_metadata(dst_path) {
-                            Ok(dm) if dm.is_file() => fs::metadata(dst_path).ok().map(|m| m.len()),
-                            Ok(_) => None,
-                            Err(_) => None,
-                        }
+                        live.as_ref().filter(|m| m.is_file()).map(fs::Metadata::len)
                     };
                     let dst_mtime = if replace_dest_symlink && dst_is_symlink {
                         None
+                    } else if dst_idx.is_some() {
+                        dst_entry.and_then(|entry| entry.mtime)
+                    } else if dst_is_symlink {
+                        fs::metadata(dst_path).ok().and_then(|m| m.modified().ok())
                     } else {
-                        dst_entry.and_then(|entry| entry.mtime).or_else(|| {
-                            if dst_idx.is_none() {
-                                fs::metadata(dst_path).ok().and_then(|m| m.modified().ok())
-                            } else {
-                                None
-                            }
-                        })
+                        live.as_ref().and_then(|m| m.modified().ok())
                     };
                     if collect_file_relation_breakdown && dst_exists && !dst_is_symlink {
                         if let Some(breakdown) =
@@ -1375,8 +1205,8 @@ pub(crate) fn pre_scan_directory(
                         rel: Arc::from(entry_display.as_str()),
                         relative_path: entry.relative_path.clone(),
                         size: 0,
-                        dev: 0,
-                        ino: 0,
+                        dev: entry.dev,
+                        ino: entry.ino,
                         mtime: None,
                         is_symlink: true,
                         link_target: entry.link_target.clone(),
@@ -1641,6 +1471,39 @@ mod tests {
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::PermissionsExt;
     use tempfile::tempdir;
+
+    #[test]
+    fn serial_and_parallel_manifests_preserve_times_exclusions_and_links() {
+        let td = tempdir().unwrap();
+        let root = td.path();
+        for i in 0..16 {
+            let dir = root.join(format!("dir{i}"));
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("file"), b"data").unwrap();
+        }
+        fs::hard_link(root.join("dir0/file"), root.join("alias")).unwrap();
+        std::os::unix::fs::symlink("dir1", root.join("link")).unwrap();
+        let stamp = FileTime::from_unix_time(1_000_000, 0);
+        let run = |parallel| {
+            filetime::set_file_atime(&root.join("dir0"), stamp).unwrap();
+            let (dirs, files, times, complete) =
+                scan_source_entries(root, Some("dir1"), parallel, true);
+            assert!(complete);
+            assert_eq!(dirs.len(), 15);
+            assert_eq!(times.len(), 16);
+            assert_eq!(times.iter().find(|t| t.rel == "dir0").unwrap().atime, stamp);
+            assert_eq!(files.len(), 17);
+            assert!(files.iter().any(|f| f.is_symlink && &*f.rel == "link"));
+            assert_eq!(files.iter().filter(|f| f.nlink == 2).count(), 2);
+            let mut facts: Vec<_> = files
+                .into_iter()
+                .map(|f| (f.relative_path, f.dev, f.ino, f.size, f.mtime))
+                .collect();
+            facts.sort();
+            facts
+        };
+        assert_eq!(run(false), run(true));
+    }
 
     #[test]
     fn destination_index_does_not_alias_percent_escapes_and_non_utf8_names() {

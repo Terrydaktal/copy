@@ -10,7 +10,7 @@ jemalloc = ["dep:jemallocator"]
 diagnostic-hooks = []
 
 [dependencies]
-fsx = { git = "https://github.com/Terrydaktal/fsx-core.git", rev = "cb2384fa1724ad414556d12297dcf2eb607ac515", default-features = false, features = ["terminal"] }
+fsx = { git = "https://github.com/Terrydaktal/fsx-core.git", rev = "966b9b6d71e2b412a5c18297d508c89304ff17e3", default-features = false, features = ["terminal", "delete", "scan"] }
 filetime = "0.2"
 sha2 = "0.10"
 jemallocator = { version = "0.5", optional = true }
