@@ -922,45 +922,23 @@ pub(crate) fn copy_file_preserve(src: &Path, dst: &Path) -> io::Result<u64> {
 }
 
 pub(crate) fn remove_path_local_if_exists(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(md) => {
-            if md.file_type().is_dir() {
-                fs::remove_dir_all(path)
-            } else {
-                fs::remove_file(path)
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
-#[allow(dead_code)]
-pub(crate) fn unlinkat_file_if_exists(path: &Path) -> io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path
         .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
-    let name = CString::new(name.as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "file name contains NUL"))?;
-    let parent = OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_CLOEXEC)
-        .open(parent)?;
-    let rc = unsafe { nix::libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) };
-    if rc == 0 {
-        return Ok(());
-    }
-    let err = io::Error::last_os_error();
-    if err.kind() == io::ErrorKind::NotFound {
-        Ok(())
-    } else if matches!(
-        err.raw_os_error(),
-        Some(nix::libc::EISDIR | nix::libc::EPERM)
-    ) {
-        remove_path_local_if_exists(path)
-    } else {
-        Err(err)
+        .ok_or_else(|| io::Error::other("missing cleanup basename"))?;
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let directory = match fsx::delete::Directory::open(parent) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let leaf = directory.entry(name)?;
+    match leaf.metadata() {
+        Ok(meta) if meta.is_dir() => {
+            directory.remove_tree(Path::new(name), fsx::delete::worker_budget(parent))
+        }
+        Ok(_) => leaf.unlink(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 

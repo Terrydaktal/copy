@@ -3,7 +3,7 @@
 
 use super::cleanup::{
     cleanup_source_dirs, cleanup_source_dirs_from_manifest, delete_sync_destination_extras,
-    prune_move_source_duplicates, remove_single_file,
+    prune_move_source_duplicates, regular_files_equal, remove_single_file,
 };
 use super::command::run_command_capture;
 use super::content::regular_file_contents_equal;
@@ -34,8 +34,7 @@ use crate::plan::{
 };
 use crate::runtime::{
     acquire_file_write_permit, batch_media_kind, configure_rayon_threads_for_media,
-    inflight_max_bytes_for_media, option_u64_saturating_add, symlink_targets_equal,
-    transfer_profile_key,
+    inflight_max_bytes_for_media, option_u64_saturating_add, transfer_profile_key,
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
@@ -666,19 +665,8 @@ fn run_multi_source_file_batch_inner(
                 None => continue,
             };
             let dst = dst_mnt.join(src_name);
-            let same = if src_lmd.file_type().is_symlink() {
-                symlink_targets_equal(src, &dst)
-            } else {
-                let src_md = match fs::metadata(src) {
-                    Ok(v) if v.is_file() => v,
-                    _ => continue,
-                };
-                match fs::metadata(&dst) {
-                    Ok(v) => v.is_file() && v.len() == src_md.len(),
-                    Err(_) => false,
-                }
-            };
-            if same && remove_single_file(src, use_sudo, requested_mode) {
+            let same = regular_files_equal(src, &dst).unwrap_or(false);
+            if same && remove_single_file(src, &src_lmd, use_sudo, requested_mode) {
                 removed.files = removed.files.saturating_add(1);
                 removed.bytes = removed
                     .bytes

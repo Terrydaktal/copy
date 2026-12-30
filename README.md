@@ -16,12 +16,18 @@ symlinks at the container path are rejected.
 - Rust toolchain (`cargo`)
 - `rsync` (used for remote endpoints and privileged transfers)
 
-Copy is an independent Cargo package. Its only shared application dependency
-is the `fsx` library with the `terminal` feature; Copy does not link SQLite,
-contact a search daemon, or read a search index. Cargo fetches
-[fsx-core](https://github.com/Terrydaktal/fsx-core) at the revision pinned
-in `Cargo.toml` and `Cargo.lock`. Local builds and CI use the same pin;
-neither requires a sibling checkout or a machine-specific Git configuration.
+Cargo fetches [fsx-core](https://github.com/Terrydaktal/fsx-core) at the
+revision pinned in `Cargo.toml` and `Cargo.lock` with the `terminal`,
+`scan` and `delete` features. No sibling checkout is required.
+Local cleanup requires Linux `openat2`. Copy does not link SQLite, contact
+a search daemon, or read a search index.
+
+Local sync rechecks manifest entries relative to pinned directories, processes
+independent files in storage-aware batches, and removes directories child-first
+only when empty. Move cleanup verifies file contents or link targets before
+removing sources. Recursive removal is reserved for authorized trees such as
+replaced destinations and staging directories. Same-filesystem rename and the
+remote transfer backend do not go through the recursive engine.
 
 ## Project Structure
 
@@ -251,7 +257,7 @@ COPY_RS_COPY_BIN="$PWD/target/release/copy-rs" \
 - Remote moves are refused: remote durability and post-transfer source cleanup cannot be verified safely by the local process.
 - Mode line and preview output remain compatible with the previous CLI behavior.
 
-Copy consumes the sibling `fsx` crate for metadata snapshots used by generic tree counts. Transfer
+Copy consumes the shared `fsx` crate for metadata snapshots used by generic tree counts. Transfer
 manifests, collision policy, hard-link recreation, sparse/reflink copying, remote execution, and
 progress/ETA behavior remain Copy-specific because they are transfer decisions rather than
 filesystem facts.
