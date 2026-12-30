@@ -12,7 +12,7 @@ use crate::plan::{
 use crate::runtime::symlink_targets_equal;
 use rustc_hash::FxHashMap;
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -31,21 +31,8 @@ fn regular_files_equal(left: &Path, right: &Path) -> io::Result<bool> {
     }
     let mut left_file = fs::File::open(left)?;
     let mut right_file = fs::File::open(right)?;
-    let mut left_buf = vec![0u8; 1024 * 1024];
-    let mut right_buf = vec![0u8; 1024 * 1024];
-    loop {
-        let left_n = left_file.read(&mut left_buf)?;
-        let right_n = right_file.read(&mut right_buf)?;
-        if left_n != right_n {
-            return Ok(false);
-        }
-        if left_n == 0 {
-            return Ok(true);
-        }
-        if left_buf[..left_n] != right_buf[..right_n] {
-            return Ok(false);
-        }
-    }
+    let capacity = left_meta.len().clamp(1, 1024 * 1024) as usize;
+    super::content::streams_equal(&mut left_file, &mut right_file, capacity)
 }
 
 pub(crate) fn remove_path_recursive(path: &Path, use_sudo: bool, mode: TransferMode) -> bool {

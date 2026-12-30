@@ -26,49 +26,15 @@ pub(crate) fn regular_file_contents_equal(source: &Path, destination: &Path) -> 
 }
 
 pub(crate) fn fill_chunk(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
-    let mut filled = 0;
-    while filled < buffer.len() {
-        if interrupted() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "content comparison cancelled",
-            ));
-        }
-        match reader.read(&mut buffer[filled..]) {
-            Ok(0) => break,
-            Ok(count) => filled += count,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(filled)
+    fsx::content::fill_chunk(reader, buffer, &interrupted)
 }
 
-fn streams_equal(
+pub(super) fn streams_equal(
     source: &mut impl Read,
     destination: &mut impl Read,
     chunk: usize,
 ) -> io::Result<bool> {
-    let mut source_buf = vec![0u8; chunk];
-    let mut destination_buf = vec![0u8; chunk];
-    loop {
-        if interrupted() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "content comparison cancelled",
-            ));
-        }
-        let source_read = fill_chunk(source, &mut source_buf)?;
-        let destination_read = fill_chunk(destination, &mut destination_buf)?;
-        if source_read != destination_read
-            || source_buf[..source_read] != destination_buf[..destination_read]
-        {
-            return Ok(false);
-        }
-        if source_read == 0 {
-            return Ok(true);
-        }
-    }
+    fsx::content::streams_equal(source, destination, chunk, interrupted)
 }
 
 #[cfg(test)]
