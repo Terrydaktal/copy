@@ -6,11 +6,9 @@ use crate::domain::{
     TransferMode, TransferProgressRates,
 };
 use crate::output::log;
-use crate::plan::existing_probe_path;
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -66,86 +64,6 @@ fn diskstats_bytes_for_keys(
     )
 }
 
-pub(crate) fn mount_source_device_for_path(path: &Path) -> Option<PathBuf> {
-    fsx::mount::mount_for_path_with_policy(path, fsx::mount::FinalSymlinkPolicy::Preserve)
-        .map(|mount| mount.source)
-        .filter(|source| source.starts_with("/dev/"))
-}
-
-pub(crate) fn device_key_for_block_device(devnode: &Path) -> Option<(u64, u64)> {
-    let md = fs::metadata(devnode).ok()?;
-    let rdev = md.rdev();
-    if rdev == 0 {
-        return None;
-    }
-    Some((nix::libc::major(rdev) as u64, nix::libc::minor(rdev) as u64))
-}
-
-pub(crate) fn parse_major_minor(raw: &str) -> Option<(u64, u64)> {
-    let mut parts = raw.trim().split(':');
-    let maj = parts.next()?.trim().parse::<u64>().ok()?;
-    let min = parts.next()?.trim().parse::<u64>().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((maj, min))
-}
-
-pub(crate) fn device_key_for_sys_block_name(name: &str) -> Option<(u64, u64)> {
-    let dev_path = Path::new("/sys/class/block").join(name).join("dev");
-    let raw = fs::read_to_string(dev_path).ok()?;
-    parse_major_minor(&raw)
-}
-
-pub(crate) fn collect_leaf_keys_for_block_name(
-    name: &str,
-    visited: &mut HashSet<String>,
-    out: &mut Vec<(u64, u64)>,
-) {
-    if !visited.insert(name.to_string()) {
-        return;
-    }
-
-    let slaves_dir = Path::new("/sys/class/block").join(name).join("slaves");
-    let mut had_slave = false;
-    if let Ok(rd) = fs::read_dir(&slaves_dir) {
-        for ent in rd.flatten() {
-            let child_name = ent.file_name().to_string_lossy().to_string();
-            if child_name.is_empty() {
-                continue;
-            }
-            had_slave = true;
-            collect_leaf_keys_for_block_name(&child_name, visited, out);
-        }
-    }
-
-    if !had_slave {
-        if let Some(k) = device_key_for_sys_block_name(name) {
-            out.push(k);
-        }
-    }
-}
-
-pub(crate) fn leaf_device_keys_for_block_device(devnode: &Path) -> Vec<(u64, u64)> {
-    let mut out: Vec<(u64, u64)> = Vec::new();
-    let mut visited: HashSet<String> = HashSet::new();
-
-    let canonical = fs::canonicalize(devnode).unwrap_or_else(|_| devnode.to_path_buf());
-    if let Some(name) = canonical.file_name().and_then(|s| s.to_str()) {
-        collect_leaf_keys_for_block_name(name, &mut visited, &mut out);
-    }
-
-    if out.is_empty() {
-        if let Some(k) = device_key_for_block_device(devnode) {
-            out.push(k);
-        }
-    }
-
-    out.sort_unstable();
-    out.dedup();
-    out
-}
-
 pub(crate) fn local_path_from_transfer_arg(arg: &str) -> Option<PathBuf> {
     let trimmed = arg.trim_end_matches('/');
     if trimmed.is_empty() {
@@ -157,49 +75,10 @@ pub(crate) fn local_path_from_transfer_arg(arg: &str) -> Option<PathBuf> {
     None
 }
 
-pub(crate) fn device_keys_for_path(path: &Path) -> Vec<(u64, u64)> {
-    if let Some(devnode) = mount_source_device_for_path(path) {
-        let keys = leaf_device_keys_for_block_device(&devnode);
-        if !keys.is_empty() {
-            return keys;
-        }
-    }
-    let Some(probe) = existing_probe_path(path) else {
-        return Vec::new();
-    };
-    let Some(md) = fs::metadata(probe).ok() else {
-        return Vec::new();
-    };
-    let dev = md.dev();
-    vec![(nix::libc::major(dev) as u64, nix::libc::minor(dev) as u64)]
-}
-
-pub(crate) fn block_name_for_dev_key(key: (u64, u64)) -> Option<String> {
-    let link = PathBuf::from(format!("/sys/dev/block/{}:{}", key.0, key.1));
-    let canon = fs::canonicalize(link).ok()?;
-    canon.file_name().map(|s| s.to_string_lossy().to_string())
-}
-
-pub(crate) fn block_leaf_names_for_path(path: &Path) -> Vec<String> {
-    let mut out: Vec<String> = device_keys_for_path(path)
-        .into_iter()
-        .filter_map(block_name_for_dev_key)
-        .collect();
-    out.sort_unstable();
-    out.dedup();
-    out
-}
-
-pub(crate) fn block_is_rotational(name: &str) -> Option<bool> {
-    let p = Path::new("/sys/class/block")
-        .join(name)
-        .join("queue/rotational");
-    let raw = fs::read_to_string(p).ok()?;
-    match raw.trim() {
-        "1" => Some(true),
-        "0" => Some(false),
-        _ => None,
-    }
+fn device_keys_for_path(devices: &fsx::storage::Devices, path: &Path) -> Vec<(u64, u64)> {
+    devices
+        .endpoint(path, fsx::mount::FinalSymlinkPolicy::Preserve)
+        .map_or_else(Vec::new, |d| d.counters.clone())
 }
 
 pub(crate) fn parse_scheduler_info(raw: &str) -> (Option<String>, HashSet<String>) {
@@ -244,7 +123,12 @@ pub(crate) fn set_block_scheduler(name: &str, scheduler: &str, use_sudo: bool) -
         .unwrap_or(false)
 }
 
-pub(crate) fn prefer_hdd_scheduler_for_paths(paths: &[&Path], use_sudo: bool, mode: TransferMode) {
+pub(crate) fn prefer_hdd_scheduler_for_paths(
+    devices: &fsx::storage::Devices,
+    paths: &[&Path],
+    use_sudo: bool,
+    mode: TransferMode,
+) {
     // Queue scheduler selection is a system-wide mutation and cannot be
     // safely restored if the process is killed. Make it an explicit opt-in
     // instead of changing unrelated workloads for every transfer.
@@ -253,8 +137,8 @@ pub(crate) fn prefer_hdd_scheduler_for_paths(paths: &[&Path], use_sudo: bool, mo
     }
     let mut block_names: BTreeSet<String> = BTreeSet::new();
     for p in paths {
-        for name in block_leaf_names_for_path(p) {
-            block_names.insert(name);
+        if let Some(device) = devices.endpoint(p, fsx::mount::FinalSymlinkPolicy::Preserve) {
+            block_names.extend(device.rotational_queues.iter().cloned());
         }
     }
     if block_names.is_empty() {
@@ -264,9 +148,6 @@ pub(crate) fn prefer_hdd_scheduler_for_paths(paths: &[&Path], use_sudo: bool, mo
     let mut changed: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     for name in block_names {
-        if !matches!(block_is_rotational(&name), Some(true)) {
-            continue;
-        }
         let sched_path = Path::new("/sys/class/block")
             .join(&name)
             .join("queue/scheduler");
@@ -398,22 +279,30 @@ impl ProcessIoWindow {
 }
 
 impl DeviceIoWindow {
-    pub(crate) fn from_local_paths(src_path: &Path, dst_path: &Path) -> Self {
+    pub(crate) fn from_local_paths(
+        devices: &fsx::storage::Devices,
+        src_path: &Path,
+        dst_path: &Path,
+    ) -> Self {
         Self {
-            src_keys: device_keys_for_path(src_path),
-            dst_keys: device_keys_for_path(dst_path),
+            src_keys: device_keys_for_path(devices, src_path),
+            dst_keys: device_keys_for_path(devices, dst_path),
             ..Self::default()
         }
     }
 
-    pub(crate) fn from_transfer_paths(src_path: &str, dst_path: &str) -> Self {
+    pub(crate) fn from_transfer_paths(
+        devices: &fsx::storage::Devices,
+        src_path: &str,
+        dst_path: &str,
+    ) -> Self {
         let src_keys = local_path_from_transfer_arg(src_path)
             .as_deref()
-            .map(device_keys_for_path)
+            .map(|p| device_keys_for_path(devices, p))
             .unwrap_or_default();
         let dst_keys = local_path_from_transfer_arg(dst_path)
             .as_deref()
-            .map(device_keys_for_path)
+            .map(|p| device_keys_for_path(devices, p))
             .unwrap_or_default();
         Self {
             src_keys,

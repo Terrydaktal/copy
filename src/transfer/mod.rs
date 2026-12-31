@@ -7,19 +7,22 @@ mod content;
 mod copy_engine;
 mod journal;
 mod local;
-mod orchestrator;
+pub(crate) mod orchestrator;
 mod remote;
-mod rename;
+pub(crate) mod rename;
 mod rsync;
+mod summary;
 mod telemetry;
+pub(crate) use summary::Summary;
 
 pub(crate) use backup::{
-    backup_base_path, backup_path_with_base, copy_path_to_backup, plan_backup_path,
+    backup_path_with_base, copy_path_to_backup, move_path_for_replace, plan_backup_path,
 };
 pub(crate) use cleanup::remove_path_recursive;
-pub(crate) use command::run_command_capture_os;
+pub(crate) use content::regular_file_contents_equal;
 pub(crate) use copy_engine::{
-    preflight_source_file_reads, preserve_directory_times_tree, run_test_hook,
+    preflight_source_file_reads, preserve_directory_times_tree, reserve_existing,
+    restore_or_retain, run_test_hook,
 };
 pub(crate) use journal::{
     acknowledge_operation_journal, inspect_operation_journal, list_operation_journals,

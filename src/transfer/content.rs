@@ -1,28 +1,26 @@
 //! Content identity checks used by metadata-first collision policies.
 
-use super::copy_engine::{interrupted, open_source_noatime};
+use super::copy_engine::{interrupted, open_source_with_flags};
 use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
 
 /// Compare regular-file bytes without retaining a content cache.
 pub(crate) fn regular_file_contents_equal(source: &Path, destination: &Path) -> io::Result<bool> {
-    let source_meta = fs::metadata(source)?;
-    let destination_meta = fs::metadata(destination)?;
-    if !source_meta.is_file() || !destination_meta.is_file() {
+    let flags = nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK;
+    let mut source_file = open_source_with_flags(source, flags)?;
+    let mut destination_file = open_source_with_flags(destination, flags)?;
+    let left = source_file.metadata()?;
+    let right = destination_file.metadata()?;
+    if !left.is_file() || !right.is_file() || left.len() != right.len() {
         return Ok(false);
     }
-    if source_meta.len() != destination_meta.len() {
-        return Ok(false);
-    }
-
-    let mut source_file = open_source_noatime(source)?;
-    let mut destination_file = fs::File::open(destination)?;
-    streams_equal(
+    Ok(streams_equal(
         &mut source_file,
         &mut destination_file,
-        source_meta.len().clamp(1, 1024 * 1024) as usize,
-    )
+        left.len().clamp(1, 1024 * 1024) as usize,
+    )? && super::rename::unchanged(&left, &fs::symlink_metadata(source)?)
+        && super::rename::unchanged(&right, &fs::symlink_metadata(destination)?))
 }
 
 pub(crate) fn fill_chunk(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {

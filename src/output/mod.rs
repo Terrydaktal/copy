@@ -38,6 +38,16 @@ pub(crate) fn log(mode: TransferMode, msg: &str, level: LogLevel) {
     }
 }
 
+/// Unrelated destination entries are informational, not part of publication.
+/// A preview-only caller still needs a nonzero status for partial totals.
+pub(crate) fn warn_uncollided_incomplete(mode: TransferMode) {
+    log(
+        mode,
+        "Uncol totals are incomplete: some unrelated destination entries were unreadable.",
+        LogLevel::Warn,
+    );
+}
+
 pub(crate) fn log_transfer_complete(mode: TransferMode) {
     if matches!(mode, TransferMode::Copy) {
         println!();

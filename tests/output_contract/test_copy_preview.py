@@ -395,6 +395,29 @@ class CopyPreviewContractTests(unittest.TestCase):
         self.assertIn(("new-dir", "new.txt"), paths, result.plain)
         self.assertIn(("extra-dir",), paths, result.plain)
 
+    def test_uncollided_counts_are_not_offset_by_link_or_directory_conflicts(self) -> None:
+        for conflict in ("symlink", "directory"):
+            with self.subTest(conflict=conflict):
+                fixture = Fixture()
+                self.addCleanup(fixture.close)
+                fixture.write("src/item", "source")
+                fixture.write("dst/extra", "unrelated")
+                if conflict == "symlink":
+                    fixture.symlink("dst/item", "missing")
+                else:
+                    fixture.write("dst/item/removed/one", "1")
+                    fixture.write("dst/item/removed/two", "2")
+                source, destination = fixture.root / "src", fixture.root / "dst"
+                expected = TreeExpectation.compare(source, destination)
+                result = run_tool("copy", [
+                    "--preview", "--replace-dest-symlink", "-c", source, destination
+                ])
+                self.assertEqual(result.returncode, 0, result.plain)
+                rows = copy_summary_rows(result.combined)
+                self.assertEqual(rows["Files"]["Uncol"], expected.uncollided_files, result.plain)
+                self.assertEqual(rows["Dirs"]["Uncol"], expected.uncollided_dirs, result.plain)
+                self.assertEqual((destination / "extra").read_text(), "unrelated")
+
     def test_preview_is_policy_independent_but_transfer_bytes_follow_policy(self) -> None:
         fixture = self.make_merge_fixture()
         self.addCleanup(fixture.close)

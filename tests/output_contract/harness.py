@@ -23,7 +23,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 def _binary(name: str) -> Path:
     if name != "copy":
         raise ValueError(f"not a Copy contract: {name}")
-    candidate = Path(os.environ.get("COPY_RS_COPY_BIN", REPO_ROOT / "target/release/copy-rs")).resolve()
+    local = os.environ.get("COPY_RS_COPY_BIN")
+    shared = os.environ.get("FSX_COPY_BIN")
+    if local and shared and Path(local).resolve() != Path(shared).resolve():
+        raise ValueError("conflicting copy test binaries: COPY_RS_COPY_BIN and FSX_COPY_BIN")
+    candidate = Path(local or shared or REPO_ROOT / "target/release/copy-rs").resolve()
     if not candidate.is_file() or not os.access(candidate, os.X_OK):
         raise FileNotFoundError(f"build Copy with cargo build --locked --release or set COPY_RS_COPY_BIN; missing {candidate}")
     return candidate

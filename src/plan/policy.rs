@@ -6,9 +6,9 @@ use crate::domain::{
 };
 use std::time::SystemTime;
 
-pub(crate) fn mtimes_equal_precision_aware(a: SystemTime, b: SystemTime) -> bool {
+fn might_be_rounded(a: SystemTime, b: SystemTime) -> bool {
     if a == b {
-        return true;
+        return false;
     }
     let Ok(a) = a.duration_since(SystemTime::UNIX_EPOCH) else {
         return false;
@@ -17,6 +17,27 @@ pub(crate) fn mtimes_equal_precision_aware(a: SystemTime, b: SystemTime) -> bool
         return false;
     };
     (a.subsec_nanos() == 0 || b.subsec_nanos() == 0) && a.as_secs() == b.as_secs()
+}
+
+/// A whole second can be an exact timestamp, not evidence that the
+/// filesystem rounded it. Keep coarse-filesystem retries idempotent only
+/// when the ambiguous pair has the same contents. Fail closed on read error.
+pub(crate) fn comparison_mtime(
+    source: impl FnOnce() -> std::path::PathBuf,
+    destination: &std::path::Path,
+    size: u64,
+    src: Option<SystemTime>,
+    dst_size: Option<u64>,
+    dst: Option<SystemTime>,
+) -> Option<SystemTime> {
+    if dst_size == Some(size)
+        && src.zip(dst).is_some_and(|(a, b)| might_be_rounded(a, b))
+        && crate::transfer::regular_file_contents_equal(&source(), destination).unwrap_or(false)
+    {
+        src
+    } else {
+        dst
+    }
 }
 
 pub(crate) fn parse_merge_collision_policy(raw: &str) -> Result<MergeCollisionPolicy, String> {
@@ -104,7 +125,10 @@ pub(crate) fn regular_file_collision_change(
     let eval_newer = if policy.predicates.newer {
         Some(match (src_mtime, dst_mtime) {
             (Some(src), Some(dst)) => {
-                if src > dst {
+                if match policy.winner {
+                    CollisionWinner::Source => src > dst,
+                    CollisionWinner::Dest => dst > src,
+                } {
                     PredicateResult::True
                 } else {
                     PredicateResult::False
@@ -155,7 +179,7 @@ pub(crate) fn regular_file_collision_change(
     let eval_metadata_differs = if policy.predicates.metadata_differs {
         Some(match (dst_size, src_mtime, dst_mtime) {
             (Some(dst_size), Some(src_mtime), Some(dst_mtime)) => {
-                if src_size != dst_size || !mtimes_equal_precision_aware(src_mtime, dst_mtime) {
+                if src_size != dst_size || src_mtime != dst_mtime {
                     PredicateResult::True
                 } else {
                     PredicateResult::False
@@ -215,7 +239,7 @@ pub(crate) fn regular_file_relation_change(
     }
 
     let same_size = dst_size == Some(src_size);
-    let same_mtime = matches!((src_mtime, dst_mtime), (Some(src), Some(dst)) if mtimes_equal_precision_aware(src, dst));
+    let same_mtime = matches!((src_mtime, dst_mtime), (Some(src), Some(dst)) if src == dst);
     if same_size && same_mtime {
         None
     } else {
@@ -233,16 +257,7 @@ pub(crate) fn classify_file_relation(
     let src_mtime = src_mtime?;
     let dst_mtime = dst_mtime?;
     let mut out = FileRelationBreakdown::default();
-    // Match the transfer relation policy: filesystems commonly expose one
-    // timestamp with sub-second precision and the other truncated to seconds.
-    // Treat those values as equal for both planning and the human-readable
-    // preview, otherwise the summary claims a newer file while the operation
-    // correctly skips it.
-    match if mtimes_equal_precision_aware(src_mtime, dst_mtime) {
-        std::cmp::Ordering::Equal
-    } else {
-        src_mtime.cmp(&dst_mtime)
-    } {
+    match src_mtime.cmp(&dst_mtime) {
         std::cmp::Ordering::Equal => match src_size.cmp(&dst_size) {
             std::cmp::Ordering::Equal => out.same_time_same_size = 1,
             std::cmp::Ordering::Greater => out.same_time_source_larger = 1,
@@ -264,20 +279,20 @@ pub(crate) fn classify_file_relation(
 
 #[cfg(test)]
 mod tests {
-    use super::mtimes_equal_precision_aware;
+    use super::might_be_rounded;
     use std::time::{Duration, SystemTime};
 
     #[test]
-    fn treats_filesystem_truncated_mtime_as_equal() {
+    fn recognizes_a_possibly_truncated_timestamp() {
         let precise = SystemTime::UNIX_EPOCH + Duration::new(42, 987_654_321);
         let truncated = SystemTime::UNIX_EPOCH + Duration::new(42, 0);
-        assert!(mtimes_equal_precision_aware(precise, truncated));
+        assert!(might_be_rounded(precise, truncated));
     }
 
     #[test]
     fn does_not_hide_second_level_mtime_changes() {
         let first = SystemTime::UNIX_EPOCH + Duration::new(42, 0);
         let second = SystemTime::UNIX_EPOCH + Duration::new(43, 0);
-        assert!(!mtimes_equal_precision_aware(first, second));
+        assert!(!might_be_rounded(first, second));
     }
 }

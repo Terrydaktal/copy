@@ -1,17 +1,13 @@
 //! Source cleanup and recursive removal for move and sync operations.
 #![allow(clippy::too_many_arguments)]
 
-use super::command::run_command_capture;
+use super::command::run_command_capture_os;
 use super::copy_engine::{ensure_no_symlink_ancestors, remove_path_local_if_exists};
 use crate::domain::{DeleteCleanupOutcome, LogLevel, SrcObjKind, TransferManifest, TransferMode};
 use crate::output::log;
-use crate::plan::{
-    map_dir_dest_path, map_dir_dest_relative_path, mtimes_equal_precision_aware, normalize_rel,
-    rel_matches_prefix,
-};
+use crate::plan::{map_dir_dest_path, map_dir_dest_relative_path, rel_matches_prefix};
 use crate::runtime::symlink_targets_equal;
 use fsx::delete::{for_each_entry, Directory};
-use rustc_hash::FxHashMap;
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -37,10 +33,7 @@ pub(crate) fn regular_files_equal(left: &Path, right: &Path) -> io::Result<bool>
     if !left_meta.is_file() || !right_meta.is_file() || left_meta.len() != right_meta.len() {
         return Ok(false);
     }
-    let mut left_file = fs::File::open(left)?;
-    let mut right_file = fs::File::open(right)?;
-    let capacity = left_meta.len().clamp(1, 1024 * 1024) as usize;
-    super::content::streams_equal(&mut left_file, &mut right_file, capacity)
+    super::content::regular_file_contents_equal(left, right)
 }
 
 pub(crate) fn remove_path_recursive(path: &Path, use_sudo: bool, mode: TransferMode) -> bool {
@@ -63,12 +56,12 @@ pub(crate) fn remove_path_recursive(path: &Path, use_sudo: bool, mode: TransferM
     }
     if use_sudo {
         let cmd = vec![
-            "rm".to_string(),
-            "-rf".to_string(),
-            "--".to_string(),
-            path.display().to_string(),
+            std::ffi::OsString::from("rm"),
+            std::ffi::OsString::from("-rf"),
+            std::ffi::OsString::from("--"),
+            path.as_os_str().to_owned(),
         ];
-        match run_command_capture(&cmd, true) {
+        match run_command_capture_os(&cmd, true) {
             Ok(out) if out.code == 0 => true,
             _ => {
                 log(
@@ -121,8 +114,7 @@ pub(crate) fn delete_sync_destination_extras(
                     && meta.inode == item.ino
                     && meta.size == item.size
                     && item.mtime.is_none_or(|expected| {
-                        meta.modified
-                            .is_some_and(|actual| mtimes_equal_precision_aware(actual, expected))
+                        meta.modified.is_some_and(|actual| actual == expected)
                     })
             };
             if !same {
@@ -170,167 +162,52 @@ pub(crate) fn delete_sync_destination_extras(
     })
 }
 
-pub(crate) fn remove_empty_dirs(path: &Path, remove_root: bool) -> bool {
-    if !fs::symlink_metadata(path)
-        .map(|md| md.file_type().is_dir())
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    let root = path.to_path_buf();
-    let Ok(anchor) = Directory::open(path) else {
-        return false;
-    };
-    let mut stack: Vec<(PathBuf, bool)> = vec![(root.clone(), false)];
-    let mut success = true;
-    while let Some((dir, visited)) = stack.pop() {
-        if !visited {
-            stack.push((dir.clone(), true));
-            let entries = match fs::read_dir(&dir) {
-                Ok(v) => v,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(_) => {
-                    success = false;
-                    continue;
-                }
-            };
-            for ent in entries {
-                let ent = match ent {
-                    Ok(ent) => ent,
-                    Err(_) => {
-                        success = false;
-                        continue;
-                    }
-                };
-                let kind = match ent.file_type() {
-                    Ok(kind) => kind,
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                    Err(_) => {
-                        success = false;
-                        continue;
-                    }
-                };
-                if kind.is_dir() {
-                    stack.push((ent.path(), false));
-                }
-            }
-            continue;
-        }
-
-        if !remove_root && dir == root {
-            continue;
-        }
-        // Let the kernel check emptiness atomically, including late arrivals.
-        let result = if dir == root {
-            with_leaf(&dir, |leaf| leaf.remove_empty())
-        } else {
-            let relative = dir.strip_prefix(&root).expect("descendant of scan root");
-            anchor.with_entry(relative, |leaf| leaf.remove_empty())
-        };
-        if let Err(err) = result {
-            if !matches!(
-                err.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
-            ) {
-                success = false;
-            }
-        }
-    }
-    success
-}
-
-pub(crate) fn cleanup_source_dirs(
-    src_root: &Path,
-    remove_root: bool,
-    use_sudo: bool,
-    mode: TransferMode,
-) -> bool {
-    if !src_root.is_dir() {
-        return true;
-    }
-    if use_sudo {
-        let mut cmd = vec!["find".to_string(), src_root.display().to_string()];
-        if !remove_root {
-            cmd.push("-mindepth".to_string());
-            cmd.push("1".to_string());
-        }
-        cmd.extend([
-            "-depth".to_string(),
-            "-type".to_string(),
-            "d".to_string(),
-            "-empty".to_string(),
-            "-delete".to_string(),
-        ]);
-        let success = run_command_capture(&cmd, true)
-            .map(|out| out.code == 0)
-            .unwrap_or(false);
-        if !success {
-            log(
-                mode,
-                "Source cleanup failed: could not remove all empty directories.",
-                LogLevel::Error,
-            );
-        }
-        success
-    } else {
-        let success = remove_empty_dirs(src_root, remove_root);
-        if !success {
-            log(
-                mode,
-                "Source cleanup failed: could not inspect or remove all empty directories.",
-                LogLevel::Error,
-            );
-        }
-        success
-    }
-}
-
+/// For every planned source, including --sudo, never rediscover empty directories.
 pub(crate) fn cleanup_source_dirs_from_manifest(
     src_root: &Path,
     manifest: &TransferManifest,
     remove_root: bool,
     exclude_rel: Option<&str>,
+    use_sudo: bool,
 ) -> bool {
-    // Resolve raw paths once: searching the timestamp vector for every directory
-    // made a move's cleanup quadratic in the number of directories.
-    let mut directory_paths: FxHashMap<&str, &Path> = FxHashMap::default();
     let root = match Directory::open(src_root) {
         Ok(root) => root,
         Err(err) => return err.kind() == io::ErrorKind::NotFound,
     };
-    for entry in &manifest.dir_times {
-        directory_paths
-            .entry(entry.rel.as_str())
-            .or_insert(entry.relative_path.as_path());
-    }
+    let removed = |result: io::Result<()>, path: &dyn Fn() -> PathBuf| match result {
+        Ok(()) => true,
+        Err(err) => match err.kind() {
+            io::ErrorKind::NotFound => true,
+            io::ErrorKind::DirectoryNotEmpty => exclude_rel.is_some(),
+            io::ErrorKind::PermissionDenied if use_sudo => {
+                let path = path();
+                if ensure_no_symlink_ancestors(path.parent().unwrap_or_else(|| Path::new(".")))
+                    .is_err()
+                {
+                    return false;
+                }
+                // rmdir atomically rejects non-empty directories, including
+                // paths populated after verification. Never run recursive find.
+                let cmd = ["rmdir".into(), "--".into(), path.into_os_string()];
+                run_command_capture_os(&cmd, true).is_ok_and(|out| out.code == 0)
+            }
+            _ => false,
+        },
+    };
     let mut success = true;
-    for rel in manifest.dirs.iter().rev() {
-        if exclude_rel
-            .map(|prefix| rel_matches_prefix(rel, prefix))
-            .unwrap_or(false)
-        {
+    for relative in manifest.dirs.iter().rev() {
+        if exclude_rel.is_some_and(|prefix| relative.starts_with(prefix)) {
             continue;
         }
-        let relative = directory_paths
-            .get(rel.as_str())
-            .copied()
-            .unwrap_or_else(|| Path::new(rel));
-        if let Err(err) = root.with_entry(relative, |leaf| leaf.remove_empty()) {
-            if err.kind() != io::ErrorKind::NotFound
-                && err.kind() != io::ErrorKind::DirectoryNotEmpty
-            {
-                success = false;
-            }
-        }
+        success &= removed(
+            root.with_entry(relative, |leaf| leaf.remove_empty()),
+            &|| src_root.join(relative),
+        );
     }
     if remove_root {
-        if let Err(err) = with_leaf(src_root, |leaf| leaf.remove_empty()) {
-            if err.kind() != io::ErrorKind::NotFound
-                && err.kind() != io::ErrorKind::DirectoryNotEmpty
-            {
-                success = false;
-            }
-        }
+        success &= removed(with_leaf(src_root, |leaf| leaf.remove_empty()), &|| {
+            src_root.to_owned()
+        });
     }
     success
 }
@@ -360,12 +237,12 @@ pub(crate) fn remove_single_file(
     }
     if use_sudo {
         let cmd = vec![
-            "rm".to_string(),
-            "-f".to_string(),
-            "--".to_string(),
-            path.display().to_string(),
+            std::ffi::OsString::from("rm"),
+            std::ffi::OsString::from("-f"),
+            std::ffi::OsString::from("--"),
+            path.as_os_str().to_owned(),
         ];
-        run_command_capture(&cmd, true)
+        run_command_capture_os(&cmd, true)
             .map(|o| o.code == 0)
             .unwrap_or_else(|_| {
                 log(
@@ -400,11 +277,8 @@ pub(crate) fn prune_move_source_duplicates(
     use_sudo: bool,
     mode: TransferMode,
     manifest: Option<&TransferManifest>,
-    _expected_files: u64,
-    _expected_bytes: u64,
 ) -> DeleteCleanupOutcome {
     let mut removed = DeleteCleanupOutcome::default();
-    let report_progress = |_force: bool, _removed: &DeleteCleanupOutcome| {};
 
     match src_obj_kind {
         SrcObjKind::File => {
@@ -426,7 +300,9 @@ pub(crate) fn prune_move_source_duplicates(
                 }
             };
             let same = regular_files_equal(src, dst).unwrap_or(false);
-            if same {
+            if !same {
+                removed.success = false;
+            } else {
                 if remove_single_file(src, &src_lmd, use_sudo, mode) {
                     removed.files += 1;
                     removed.bytes += if src_lmd.file_type().is_symlink() {
@@ -438,7 +314,6 @@ pub(crate) fn prune_move_source_duplicates(
                     removed.success = false;
                 }
             }
-            report_progress(false, &removed);
         }
         SrcObjKind::Dir => {
             let Some(src_base) = src_root.file_name() else {
@@ -483,22 +358,14 @@ pub(crate) fn prune_move_source_duplicates(
                                 continue;
                             }
                         };
-                        let source_unchanged = src_md.dev() == entry.dev
-                            && src_md.ino() == entry.ino
-                            && (entry.is_symlink || src_md.len() == entry.size)
-                            && (entry.is_symlink
-                                || entry.mtime.is_none()
-                                || src_md.modified().ok().zip(entry.mtime).is_some_and(
-                                    |(actual, expected)| {
-                                        mtimes_equal_precision_aware(actual, expected)
-                                    },
-                                ));
-                        if !source_unchanged {
+                        if !super::rename::matches_plan(entry, &src_md) {
+                            removed.success = false;
                             continue;
                         }
                         let destination_matches =
                             regular_files_equal(&src_file, &dst_item).unwrap_or(false);
                         if !destination_matches {
+                            removed.success = false;
                             continue;
                         }
                         if use_sudo {
@@ -509,21 +376,26 @@ pub(crate) fn prune_move_source_duplicates(
                         } else {
                             removed.success = false;
                         }
-                        report_progress(false, &removed);
                     }
                 }
                 const PRIVILEGED_DELETE_CHUNK: usize = 256;
                 for chunk in privileged_deletes.chunks(PRIVILEGED_DELETE_CHUNK) {
-                    let mut cmd = vec!["rm".to_string(), "-f".to_string(), "--".to_string()];
-                    cmd.extend(chunk.iter().map(|(path, _)| path.display().to_string()));
-                    let command_ok = run_command_capture(&cmd, true)
+                    let mut cmd = vec![
+                        std::ffi::OsString::from("rm"),
+                        std::ffi::OsString::from("-f"),
+                        std::ffi::OsString::from("--"),
+                    ];
+                    cmd.extend(chunk.iter().map(|(path, _)| path.as_os_str().to_owned()));
+                    let command_ok = run_command_capture_os(&cmd, true)
                         .map(|output| output.code == 0)
                         .unwrap_or(false);
                     if !command_ok {
                         removed.success = false;
                     }
                     for (path, size) in chunk {
-                        if fs::symlink_metadata(path).is_err() {
+                        if fs::symlink_metadata(path)
+                            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                        {
                             removed.files = removed.files.saturating_add(1);
                             removed.bytes = removed.bytes.saturating_add(*size);
                         } else {
@@ -531,74 +403,21 @@ pub(crate) fn prune_move_source_duplicates(
                         }
                     }
                 }
-                report_progress(true, &removed);
                 return removed;
             }
 
-            for ent in crate::runtime::scan_walk_with_timeout(src_root, std::time::Duration::ZERO) {
-                let ent = match ent {
-                    Ok(ent) => ent,
-                    Err(_) => {
-                        removed.success = false;
-                        continue;
-                    }
-                };
-                let p = ent.path();
-                if p == src_root {
-                    continue;
-                }
-                let md = match fs::symlink_metadata(&p) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        removed.success = false;
-                        continue;
-                    }
-                };
-                if !md.is_file() && !md.file_type().is_symlink() {
-                    continue;
-                }
-                let rel = match p.strip_prefix(src_root) {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                };
-                let rel_str = normalize_rel(rel);
-                if exclude_rel
-                    .map(|prefix| rel_matches_prefix(&rel_str, prefix))
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
-                let dst_item = if include_root {
-                    dst_base.join(src_base).join(rel)
-                } else {
-                    dst_base.join(rel)
-                };
-
-                if p == dst_item {
-                    continue;
-                }
-
-                if regular_files_equal(&p, &dst_item).unwrap_or(false) {
-                    if remove_single_file(&p, &md, use_sudo, mode) {
-                        removed.files += 1;
-                        removed.bytes += md.len();
-                    } else {
-                        removed.success = false;
-                    }
-                }
-                report_progress(false, &removed);
-            }
+            // A live rescan could widen a move to include files that were
+            // never previewed or transferred.
+            removed.success = false;
         }
     }
 
-    report_progress(true, &removed);
     removed
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::MergeCollisionPolicy;
     use crate::plan::pre_scan_directory;
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
@@ -623,7 +442,7 @@ mod tests {
         let raw_rel = fsx::encode_lossless_path(&raw);
         let child_rel = fsx::encode_lossless_path(&child);
         let manifest = TransferManifest {
-            dirs: vec![raw_rel.clone(), child_rel.clone()],
+            dirs: vec![raw.clone(), child.clone()],
             dir_times: vec![
                 directory_entry(&child_rel, child),
                 directory_entry(&raw_rel, raw.clone()),
@@ -634,7 +453,8 @@ mod tests {
             root.path(),
             &manifest,
             false,
-            None
+            None,
+            false
         ));
         assert!(!root.path().join(raw).exists());
         assert!(root.path().join("%FF").is_dir());
@@ -656,7 +476,8 @@ mod tests {
             root.path(),
             &manifest,
             false,
-            Some("keep")
+            Some("keep"),
+            false
         ));
         assert!(root.path().join("keep").is_dir());
         assert_eq!(
@@ -671,7 +492,8 @@ mod tests {
             root.path(),
             &changed,
             false,
-            None
+            None,
+            false
         ));
         assert_eq!(fs::read(root.path().join("changed-type")).unwrap(), b"keep");
     }
@@ -683,7 +505,7 @@ mod tests {
         for index in 0..1024 {
             let rel = format!("directory-{index}");
             fs::create_dir(root.path().join(&rel)).unwrap();
-            manifest.dirs.push(rel.clone());
+            manifest.dirs.push(PathBuf::from(&rel));
             manifest
                 .dir_times
                 .push(directory_entry(&rel, PathBuf::from(&rel)));
@@ -696,14 +518,15 @@ mod tests {
             root.path(),
             &manifest,
             false,
-            None
+            None,
+            false
         ));
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
         assert!(root.path().join("unrelated").is_dir());
     }
 
     #[test]
-    fn fallback_prunes_only_empty_directories_and_never_follows_links() {
+    fn manifest_cleanup_refuses_symlink_ancestors_and_keeps_unplanned_dirs() {
         let td = tempdir().unwrap();
         let src = td.path().join("src");
         let outside = td.path().join("outside");
@@ -712,7 +535,15 @@ mod tests {
         fs::write(src.join("new/file"), b"safe").unwrap();
         fs::create_dir_all(outside.join("empty")).unwrap();
         std::os::unix::fs::symlink(&outside, src.join("link")).unwrap();
-        assert!(remove_empty_dirs(&src, true));
+        let manifest = TransferManifest {
+            dirs: vec!["old".into(), "old/empty".into(), "link/empty".into()],
+            ..Default::default()
+        };
+        fs::create_dir(src.join("late")).unwrap();
+        assert!(!cleanup_source_dirs_from_manifest(
+            &src, &manifest, false, None, false
+        ));
+        assert!(src.join("late").is_dir());
         assert!(!src.join("old").exists());
         assert!(src.join("new/file").is_file());
         assert!(outside.join("empty").is_dir());
@@ -734,19 +565,16 @@ mod tests {
             };
             create().unwrap();
             let scan = pre_scan_directory(
+                &Default::default(),
                 &src,
                 &dst,
-                false,
-                true,
-                false,
-                false,
-                false,
-                true,
-                false,
-                MergeCollisionPolicy::default(),
-                None,
-                None,
-                false,
+                crate::plan::DirectoryOptions {
+                    build_manifest: true,
+
+                    sync_mode: true,
+
+                    ..Default::default()
+                },
             );
             let manifest = scan.transfer_manifest.unwrap();
             if kind == "new-child" {
@@ -803,19 +631,16 @@ mod tests {
             .expect("destination non-UTF-8 file");
 
         let scan = pre_scan_directory(
+            &Default::default(),
             &source,
             &destination,
-            false,
-            true,
-            false,
-            false,
-            false,
-            true,
-            false,
-            MergeCollisionPolicy::default(),
-            None,
-            None,
-            false,
+            crate::plan::DirectoryOptions {
+                build_manifest: true,
+
+                sync_mode: true,
+
+                ..Default::default()
+            },
         );
         assert!(scan.scan_complete);
         let manifest = scan.transfer_manifest.expect("sync manifest");

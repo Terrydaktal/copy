@@ -108,7 +108,7 @@ pub(crate) fn print_help() {
     println!("                        Local transfers use the Rust backend; remote or --sudo transfers use rsync.");
     println!("                        Uses Copy's size/mtime comparison; keeps source and deletes destination-only entries.");
     println!("                        Merge/sync semantics; not target replacement semantics like --overwrite.");
-    println!("  --verify             Hash copied regular files with SHA-256 and verify the published destination bytes.");
+    println!("  --verify             Verify regular files with SHA-256 before atomic publication or after an in-place write.");
     println!("                        Local Rust backend only; this adds a second read pass and is disabled by default.");
     println!("  -v, --verbose, --showall");
     println!("                        Show full preview tree (new, modified, identical, uncollided, deleted).");

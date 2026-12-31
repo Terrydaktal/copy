@@ -1,7 +1,7 @@
 use super::storage;
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 
 pub(super) struct Record {
     pub(super) contents: String,
@@ -42,12 +42,8 @@ impl Status {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Owner {
-    Alive,
-    Gone,
-    Unknown,
-}
+use fsx::process::Owner;
+pub(super) use fsx::process::{boot_id, starttime as process_starttime};
 
 impl Record {
     pub(super) fn read(file: &File, id: &str) -> io::Result<Self> {
@@ -139,61 +135,9 @@ impl Record {
     }
 
     fn owner(&self, id: &str) -> Owner {
-        if let (Some(expected), Some(current)) = (self.owner_boot_id.as_deref(), boot_id()) {
-            if expected != current {
-                return Owner::Gone;
-            }
-        }
-        let pid = id
-            .split_once('-')
-            .and_then(|(pid, _)| pid.parse::<u32>().ok())
-            .unwrap();
-        if let Some(actual) = process_starttime(pid) {
-            return match (&self.owner_boot_id, self.owner_starttime) {
-                (Some(_), Some(expected)) if expected != actual => Owner::Gone,
-                (Some(expected_boot), Some(_)) if boot_id().as_ref() == Some(expected_boot) => {
-                    Owner::Alive
-                }
-                _ => Owner::Unknown,
-            };
-        }
-        if unsafe { nix::libc::kill(pid as nix::libc::pid_t, 0) } != 0
-            && io::Error::last_os_error().raw_os_error() == Some(nix::libc::ESRCH)
-        {
-            Owner::Gone
-        } else {
-            Owner::Unknown
-        }
+        let Some(pid) = id.split_once('-').and_then(|(pid, _)| pid.parse().ok()) else {
+            return Owner::Unknown;
+        };
+        fsx::process::status(pid, self.owner_boot_id.as_deref(), self.owner_starttime)
     }
-}
-
-fn small_proc_file(path: &str) -> Option<String> {
-    let mut text = String::new();
-    File::open(path)
-        .ok()?
-        .take(16 * 1024 + 1)
-        .read_to_string(&mut text)
-        .ok()?;
-    (text.len() <= 16 * 1024).then_some(text)
-}
-
-pub(super) fn boot_id() -> Option<String> {
-    let id = small_proc_file("/proc/sys/kernel/random/boot_id")?;
-    let id = id.trim();
-    (!id.is_empty()
-        && id.len() <= 64
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-'))
-    .then(|| id.to_owned())
-}
-
-pub(super) fn process_starttime(pid: u32) -> Option<u64> {
-    let text = small_proc_file(&format!("/proc/{pid}/stat"))?;
-    text.rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
 }

@@ -1,16 +1,134 @@
 //! Same-filesystem rename accelerators for merge and move operations.
 
-use crate::domain::TransferManifest;
-use crate::plan::{can_fast_rename_same_fs, top_level_rel_component};
-use rustc_hash::FxHashMap;
-use std::collections::HashSet;
+use crate::domain::{ManifestFileEntry, TransferManifest};
+use crate::plan::can_fast_rename_same_fs;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+pub(crate) fn matches_plan(entry: &ManifestFileEntry, md: &fs::Metadata) -> bool {
+    entry.dev == md.dev()
+        && entry.ino == md.ino()
+        && if entry.is_symlink {
+            md.is_symlink()
+        } else {
+            md.is_file()
+                && entry.size == md.len()
+                && entry
+                    .mtime
+                    .is_none_or(|time| md.modified().ok() == Some(time))
+        }
+}
+
+pub(crate) fn unchanged(old: &fs::Metadata, new: &fs::Metadata) -> bool {
+    old.dev() == new.dev()
+        && old.ino() == new.ino()
+        && old.file_type() == new.file_type()
+        && old.len() == new.len()
+        && old.modified().ok() == new.modified().ok()
+        && (old.ctime(), old.ctime_nsec()) == (new.ctime(), new.ctime_nsec())
+}
+
+// An atomic directory move includes *every* child. Reconcile native path
+// membership before taking this shortcut, including empty directories.
+pub(crate) fn validate_move(
+    root: &Path,
+    manifest: &TransferManifest,
+    exclude: Option<&str>,
+) -> io::Result<()> {
+    let mut approved = HashSet::new();
+    for file in manifest.copy_files.iter().chain(&manifest.identical_files) {
+        let rel = file
+            .relative_path
+            .as_deref()
+            .ok_or_else(|| io::Error::other("missing source path"))?;
+        if !matches_plan(file, &root.join(rel).symlink_metadata()?) {
+            return Err(io::Error::other(format!(
+                "source changed: {}",
+                rel.display()
+            )));
+        }
+        approved.insert(rel);
+    }
+    for dir in &manifest.dir_times {
+        if !dir.relative_path.as_os_str().is_empty() {
+            approved.insert(&dir.relative_path);
+        }
+    }
+    for dir in &manifest.dir_times {
+        let path = root.join(&dir.relative_path);
+        let md = path.symlink_metadata()?;
+        if !md.is_dir() || filetime::FileTime::from_last_modification_time(&md) != dir.mtime {
+            return Err(io::Error::other(format!(
+                "directory changed: {}",
+                path.display()
+            )));
+        }
+        for child in fs::read_dir(&path)? {
+            let rel = dir.relative_path.join(child?.file_name());
+            if exclude.is_some_and(|prefix| rel == Path::new(prefix)) {
+                continue;
+            }
+            if !approved.remove(rel.as_path()) {
+                return Err(io::Error::other(format!(
+                    "unplanned entry: {}",
+                    rel.display()
+                )));
+            }
+        }
+    }
+    if !approved.is_empty() {
+        return Err(io::Error::other("a planned entry disappeared"));
+    }
+    Ok(())
+}
+
+// An existence probe followed by rename is not a no-replace operation.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    no_replace_at(nix::libc::AT_FDCWD, from, to)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) fn no_replace_at(parent: i32, from: &Path, to: &Path) -> io::Result<()> {
+    use nix::libc;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let src = CString::new(from.as_os_str().as_bytes())?;
+    let dst = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both C strings outlive the syscall; 1 is RENAME_NOREPLACE.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            parent,
+            src.as_ptr(),
+            parent,
+            dst.as_ptr(),
+            1u32,
+        )
+    } == 0
+    {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) fn no_replace(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+fn top(rel: &Path) -> &OsStr {
+    rel.iter().next().unwrap_or_default()
+}
 
 #[derive(Default, Clone, Copy)]
 pub(crate) struct PreMergeFastRenameStats {
     pub(crate) moved_entries: u64,
-    pub(crate) moved_files: u64,
     pub(crate) moved_bytes: u64,
     pub(crate) removed_copy_bytes: u64,
 }
@@ -25,84 +143,63 @@ pub(crate) fn premerge_fast_rename_noncolliding_children(
         return PreMergeFastRenameStats::default();
     }
 
-    let mut aggregate_by_top: FxHashMap<String, (u64, u64, u64)> = FxHashMap::default();
-    if let Some(manifest) = manifest.as_deref() {
-        for entry in &manifest.identical_files {
-            if let Some(top) = top_level_rel_component(&entry.rel) {
-                let aggregate = aggregate_by_top.entry(top.to_string()).or_default();
-                aggregate.0 = aggregate.0.saturating_add(1);
-                aggregate.1 = aggregate.1.saturating_add(entry.size);
-            }
-        }
-        for entry in &manifest.copy_files {
-            if let Some(top) = top_level_rel_component(&entry.rel) {
-                let aggregate = aggregate_by_top.entry(top.to_string()).or_default();
-                aggregate.0 = aggregate.0.saturating_add(1);
-                aggregate.1 = aggregate.1.saturating_add(entry.size);
-                aggregate.2 = aggregate.2.saturating_add(entry.size);
-            }
+    let Some(manifest) = manifest else {
+        return PreMergeFastRenameStats::default();
+    };
+    let mut aggregate = HashMap::new();
+    for entry in &manifest.dir_times {
+        if !entry.relative_path.as_os_str().is_empty() {
+            aggregate
+                .entry(top(&entry.relative_path).to_owned())
+                .or_insert(0u64);
         }
     }
-
-    let mut children: Vec<PathBuf> = match fs::read_dir(src_root) {
-        Ok(rd) => rd
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .collect(),
-        Err(_) => return PreMergeFastRenameStats::default(),
-    };
-    children.sort();
-
+    for entry in manifest.copy_files.iter().chain(&manifest.identical_files) {
+        let Some(rel) = entry.relative_path.as_deref() else {
+            return PreMergeFastRenameStats::default();
+        };
+        *aggregate.entry(top(rel).to_owned()).or_default() += entry.size;
+    }
     let mut moved_names = HashSet::new();
     let mut stats = PreMergeFastRenameStats::default();
-    for src_child in children {
-        let name = match src_child.file_name() {
-            Some(name) => name.to_string_lossy().to_string(),
-            None => continue,
-        };
-        if exclude_top_level_name == Some(name.as_str()) {
+    for (name, bytes) in aggregate {
+        if exclude_top_level_name.is_some_and(|excluded| name == OsStr::new(excluded)) {
             continue;
         }
-        let dst_child = dst_root.join(&name);
-        if dst_child.exists() || src_child == dst_child {
-            continue;
-        }
-        if !can_fast_rename_same_fs(&src_child, &dst_child) {
-            continue;
-        }
-
-        let (child_files, child_bytes, removed_copy_bytes) =
-            aggregate_by_top.get(&name).copied().unwrap_or_default();
-        if fs::rename(&src_child, &dst_child).is_ok() {
+        let source = src_root.join(&name);
+        let destination = dst_root.join(&name);
+        if can_fast_rename_same_fs(&source, &destination)
+            && no_replace(&source, &destination).is_ok()
+        {
             moved_names.insert(name);
-            stats.moved_entries = stats.moved_entries.saturating_add(1);
-            stats.moved_files = stats.moved_files.saturating_add(child_files);
-            stats.moved_bytes = stats.moved_bytes.saturating_add(child_bytes);
-            stats.removed_copy_bytes = stats.removed_copy_bytes.saturating_add(removed_copy_bytes);
+            stats.moved_entries += 1;
+            stats.moved_bytes += bytes;
         }
     }
-
     if moved_names.is_empty() {
         return stats;
     }
-
-    if let Some(manifest) = manifest {
-        manifest.dirs.retain(|rel| {
-            top_level_rel_component(rel)
-                .map(|top| !moved_names.contains(top))
-                .unwrap_or(true)
-        });
-        manifest.copy_files.retain(|entry| {
-            top_level_rel_component(&entry.rel)
-                .map(|top| !moved_names.contains(top))
-                .unwrap_or(true)
-        });
-        manifest.identical_files.retain(|entry| {
-            top_level_rel_component(&entry.rel)
-                .map(|top| !moved_names.contains(top))
-                .unwrap_or(true)
-        });
-    }
+    let keep = |rel: &Path| !moved_names.contains(top(rel));
+    manifest.dirs.retain(|path| keep(path));
+    manifest.dir_times.retain(|d| keep(&d.relative_path));
+    let mut anchors = HashSet::new();
+    let mut remaining = HashSet::new();
+    manifest.copy_files.retain(|entry| {
+        let retain = entry.relative_path.as_deref().is_none_or(keep);
+        if !entry.is_symlink {
+            let key = (entry.dev, entry.ino);
+            if !entry.can_publish_hardlink() || anchors.insert(key) {
+                stats.removed_copy_bytes += entry.size;
+            }
+            if retain && (!entry.can_publish_hardlink() || remaining.insert(key)) {
+                stats.removed_copy_bytes -= entry.size;
+            }
+        }
+        retain
+    });
+    manifest
+        .identical_files
+        .retain(|entry| entry.relative_path.as_deref().is_none_or(keep));
 
     stats
 }

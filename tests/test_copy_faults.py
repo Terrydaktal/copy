@@ -31,6 +31,94 @@ def test_env(state):
 
 
 class CopyFaultIntegrationTests(unittest.TestCase):
+    def test_reused_staging_path_is_neither_published_nor_unlinked(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source, target = root / "source", root / "target"
+            source.write_bytes(b"fresh content")
+            target.write_bytes(b"prior")
+            hook = root / "replace_stage.py"
+            hook.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, pathlib\n"
+                "if os.environ['COPY_RS_TEST_HOOK_POINT'] == 'before-publication':\n"
+                "    root = pathlib.Path(os.environ['COPY_RS_TEST_HOOK_PATH']).parent\n"
+                "    stage, = root.glob('.copy-rs-partial-*')\n"
+                "    stage.rename(root / 'moved')\n"
+                "    stage.write_bytes(b'unrelated')\n"
+            )
+            hook.chmod(0o700)
+            env = test_env(root / "state")
+            env["COPY_RS_TEST_HOOK"] = str(hook)
+            proc = subprocess.run([COPY_BIN, source, target], input="y\n", text=True,
+                                  capture_output=True, env=env, timeout=10)
+            output = proc.stdout + proc.stderr
+            self.assertNotEqual(proc.returncode, 0, output)
+            self.assertIn("staging path changed", output)
+            self.assertEqual(target.read_bytes(), b"prior")
+            self.assertEqual((root / "moved").read_bytes(), b"fresh content")
+            stage, = root.glob(".copy-rs-partial-*")
+            self.assertEqual(stage.read_bytes(), b"unrelated")
+
+    def test_directory_stage_reuse_keeps_prior_file_and_unrelated_arrival(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source, target = root / "src", root / "file"
+            source.mkdir()
+            (source / "payload").write_bytes(b"source")
+            target.write_bytes(b"original")
+            hook = root / "swap_stage.py"
+            hook.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, pathlib\n"
+                "if os.environ['COPY_RS_TEST_HOOK_POINT'] == 'before-directory-publication':\n"
+                "    root = pathlib.Path(os.environ['COPY_RS_TEST_HOOK_PATH']).parent\n"
+                "    stage, = root.glob('.move-stage-*')\n"
+                "    stage.rename(root / 'parked')\n"
+                "    stage.mkdir()\n"
+                "    (stage / 'untouched').write_bytes(b'other')\n"
+            )
+            hook.chmod(0o700)
+            env = test_env(root / "state")
+            env["COPY_RS_TEST_HOOK"] = str(hook)
+            proc = subprocess.run([COPY_BIN, "--move", "-o", source, target],
+                                  input="y\n", text=True, capture_output=True, env=env, timeout=10)
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(target.read_bytes(), b"original")
+            self.assertEqual((source / "payload").read_bytes(), b"source")
+            self.assertEqual((root / "parked" / "payload").read_bytes(), b"source")
+            stage, = root.glob(".move-stage-*")
+            self.assertEqual((stage / "untouched").read_bytes(), b"other")
+
+    def test_directory_arrival_preserves_original_source_and_replacement(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source, target = root / "src" / "folder", root / "dest" / "folder"
+            source.mkdir(parents=True)
+            target.mkdir(parents=True)
+            (source / "fresh").write_bytes(b"source")
+            (target / "old").write_bytes(b"original")
+            hook = root / "new_arrival.py"
+            hook.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, pathlib\n"
+                "if os.environ['COPY_RS_TEST_HOOK_POINT'] == 'before-directory-publication':\n"
+                "    pathlib.Path(os.environ['COPY_RS_TEST_HOOK_PATH']).mkdir()\n"
+            )
+            hook.chmod(0o700)
+            env = test_env(root / "state")
+            env["COPY_RS_TEST_HOOK"] = str(hook)
+            proc = subprocess.run([COPY_BIN, "--move", "-o", source, target.parent],
+                                  input="y\n", text=True, capture_output=True, env=env, timeout=10)
+            output = proc.stdout + proc.stderr
+            self.assertNotEqual(proc.returncode, 0, output)
+            self.assertEqual(list(target.iterdir()), [], output)
+            self.assertEqual((source / "fresh").read_bytes(), b"source")
+            backups = list(target.parent.glob(".copy-rs-rollback-*"))
+            self.assertEqual(len(backups), 1, output)
+            self.assertIn(str(backups[0]), output)
+            self.assertEqual((backups[0] / "old").read_bytes(), b"original")
+
     def test_hard_crash_retains_each_journal_boundary(self):
         for boundary in ("planned", "transferring", "published", "complete"):
             with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as td:
@@ -69,14 +157,14 @@ class CopyFaultIntegrationTests(unittest.TestCase):
             env["COPY_RS_TEST_HOOK"] = str(root / "remove-source.sh")
             Path(env["COPY_RS_TEST_HOOK"]).write_text(
                 "#!/bin/sh\n"
-                "if [ \"$COPY_RS_TEST_HOOK_POINT\" = after-preflight-before-execution ]; then\n"
-                f"  rm -- '{source}'\n"
+                "if [ \"$COPY_RS_TEST_HOOK_POINT\" = before-publication ]; then\n"
+                f"  mv -- '{source}' '{source}.moved'\n"
                 "fi\n",
                 encoding="utf-8",
             )
             Path(env["COPY_RS_TEST_HOOK"]).chmod(0o755)
             proc = subprocess.run(
-                [str(COPY_BIN), str(source), str(destination)],
+                [str(COPY_BIN), "--verify", str(source), str(destination)],
                 input="y\n",
                 text=True,
                 capture_output=True,
@@ -168,6 +256,7 @@ class CopyFaultIntegrationTests(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("verification failed", proc.stdout + proc.stderr)
+            self.assertFalse(destination.exists())
 
     def test_mutation_between_preview_and_preflight_is_rejected_without_writes(self):
         self._assert_source_removal_at_hook("after-preview-before-preflight", 1)
@@ -185,7 +274,7 @@ class CopyFaultIntegrationTests(unittest.TestCase):
             hook.write_text(
                 "#!/bin/sh\n"
                 f"if [ \"$COPY_RS_TEST_HOOK_POINT\" = '{point}' ]; then\n"
-                f"  rm -- '{source}'\n"
+                f"  mv -- '{source}' '{source}.moved'\n"
                 "fi\n",
                 encoding="utf-8",
             )

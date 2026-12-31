@@ -28,7 +28,9 @@ fn operation_classes_do_not_count_metadata_or_directories_as_files() {
 #[test]
 fn manifest_with_33_files_and_37_metadata_updates_has_33_files_not_70() {
     let manifest = TransferManifest {
-        dirs: (0..14).map(|index| format!("dir-{index}")).collect(),
+        dirs: (0..14)
+            .map(|index| std::path::PathBuf::from(format!("dir-{index}")))
+            .collect(),
         dir_times: (0..37)
             .map(|index| ManifestDirTimeEntry {
                 rel: format!("dir-{index}"),

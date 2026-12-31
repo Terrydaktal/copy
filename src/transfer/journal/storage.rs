@@ -40,19 +40,7 @@ pub(super) fn validate_id(id: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn try_lock(file: &File) -> io::Result<bool> {
-    let result =
-        unsafe { nix::libc::flock(file.as_raw_fd(), nix::libc::LOCK_EX | nix::libc::LOCK_NB) };
-    if result == 0 {
-        return Ok(true);
-    }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(nix::libc::EWOULDBLOCK) {
-        Ok(false)
-    } else {
-        Err(error)
-    }
-}
+pub(super) use fsx::lease::try_exclusive as try_lock;
 
 impl JournalDirectory {
     pub(super) fn open(path: &Path, create: bool) -> io::Result<Option<Self>> {

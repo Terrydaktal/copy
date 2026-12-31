@@ -189,11 +189,16 @@ impl EtaWorkload {
             is_dir: true,
             ..EtaWorkOp::default()
         }));
-        operations.extend(manifest.copy_files.iter().map(|entry| EtaWorkOp {
-            bytes: entry.size,
-            bin: eta_file_bin(entry.size) as u8,
-            is_dir: false,
-            is_metadata: false,
+        let mut anchors = std::collections::HashSet::new();
+        operations.extend(manifest.copy_files.iter().map(|entry| {
+            let link = entry.can_publish_hardlink() && !anchors.insert((entry.dev, entry.ino));
+            let bytes = if link { 0 } else { entry.size };
+            EtaWorkOp {
+                bytes,
+                bin: eta_file_bin(bytes) as u8,
+                is_dir: false,
+                is_metadata: link,
+            }
         }));
         operations.extend(manifest.dir_times.iter().map(|_| EtaWorkOp {
             is_metadata: true,

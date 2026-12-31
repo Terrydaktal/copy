@@ -36,36 +36,20 @@ fn transfer_kind(kind: fsx::storage::StorageKind) -> MediaKind {
     }
 }
 
-pub(crate) fn dev_media_kind(path: &Path) -> MediaKind {
-    device_id(path).map_or(MediaKind::Other, |dev| {
-        transfer_kind(fsx::storage::for_device_at(path, dev))
-    })
+pub(crate) fn dev_media_kind(devices: &fsx::storage::Devices, path: &Path) -> MediaKind {
+    transfer_kind(devices.kind(path))
 }
 
-// Copy owns its global transfer pool and ordered manifest walker. Only
-// directory enumeration on a spindle should bypass the pool.
-pub(crate) fn scan_walk(path: &Path) -> jwalk::WalkDir {
-    scan_walk_with_timeout(path, std::time::Duration::from_secs(1))
-}
-
-pub(crate) fn scan_walk_with_timeout(
-    path: &Path,
-    busy_timeout: std::time::Duration,
-) -> jwalk::WalkDir {
-    let parallelism = if dev_media_kind(path) == MediaKind::Hdd {
-        jwalk::Parallelism::Serial
-    } else {
-        jwalk::Parallelism::RayonDefaultPool { busy_timeout }
-    };
-    jwalk::WalkDir::new(path)
-        .sort(false)
-        .skip_hidden(false)
-        .parallelism(parallelism)
-}
-
-pub(crate) fn batch_media_kind<'a>(paths: impl Iterator<Item = &'a Path>) -> MediaKind {
+pub(crate) fn batch_media_kind<'a>(
+    devices: &fsx::storage::Devices,
+    paths: impl Iterator<Item = &'a Path>,
+) -> MediaKind {
     combine_devices(paths.map(|path| (path, device_id(path))), |path, dev| {
-        transfer_kind(fsx::storage::for_device_at(path, dev))
+        transfer_kind(
+            devices
+                .at(path, dev, fsx::mount::FinalSymlinkPolicy::Follow)
+                .kind,
+        )
     })
 }
 
@@ -108,15 +92,7 @@ pub(crate) fn transfer_profile_key(source: &Path, destination: &Path) -> u64 {
 }
 
 pub(crate) fn symlink_targets_equal(src: &Path, dst: &Path) -> bool {
-    let src_md = match fs::symlink_metadata(src) {
-        Ok(metadata) if metadata.file_type().is_symlink() => metadata,
-        _ => return false,
-    };
-    let dst_md = match fs::symlink_metadata(dst) {
-        Ok(metadata) if metadata.file_type().is_symlink() => metadata,
-        _ => return false,
-    };
-    let _ = (src_md, dst_md);
+    // read_link itself rejects non-symlinks; an lstat first only adds a race.
     match (fs::read_link(src), fs::read_link(dst)) {
         (Ok(source), Ok(destination)) => source == destination,
         _ => false,
@@ -135,7 +111,7 @@ fn parse_env_u64(name: &str) -> Option<u64> {
     (parsed != 0).then_some(parsed)
 }
 
-fn preferred_thread_count(media: MediaKind) -> usize {
+pub(crate) fn preferred_thread_count(media: MediaKind) -> usize {
     if let Some(n) = parse_env_threads() {
         return match media {
             MediaKind::Hdd => n.clamp(1, 2),
@@ -217,10 +193,13 @@ pub(crate) fn acquire_file_write_permit(
     Some(lim.acquire(reserve))
 }
 
-pub(crate) fn configure_rayon_threads_for_media(media: MediaKind) {
+pub(crate) fn configure_rayon_threads_for_media(media: MediaKind, work_items: usize) {
+    if rayon::current_thread_index().is_some() {
+        return;
+    }
     static INIT: Once = Once::new();
     INIT.call_once(|| {
-        let threads = preferred_thread_count(media);
+        let threads = preferred_thread_count(media).min(work_items.max(1));
         let _ = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build_global();
@@ -262,8 +241,11 @@ mod tests {
     #[test]
     fn dev_media_kind_probes_existing_parent_for_missing_target() {
         let td = tempdir().expect("tempdir");
-        let existing = dev_media_kind(td.path());
-        let missing = dev_media_kind(&td.path().join("not-created").join("target"));
+        let existing = dev_media_kind(&Default::default(), td.path());
+        let missing = dev_media_kind(
+            &Default::default(),
+            &td.path().join("not-created").join("target"),
+        );
         assert_eq!(missing, existing);
     }
 

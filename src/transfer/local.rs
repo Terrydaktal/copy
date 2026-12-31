@@ -1,11 +1,14 @@
 //! Local Rust-backend transfer execution and worker coordination.
 #![allow(clippy::too_many_arguments)]
 
+#[cfg(test)]
+mod tests;
+
 use super::content::regular_file_contents_equal;
 use super::copy_engine::{
-    copy_file_preserve_atomic_with_progress_buffer, copy_file_preserve_with_progress_buffer,
-    copy_hardlink_atomic, copy_symlink_atomic, ensure_directory_target, interrupted,
-    preserve_directory_times_tree, verify_regular_file_pair_with_buffers, VerificationBuffers,
+    copy_file_preserve_atomic_with_progress_buffer, copy_hardlink_atomic, copy_symlink_atomic,
+    ensure_directory_target, interrupted, preserve_directory_times_tree,
+    verify_regular_file_pair_with_buffers, VerificationBuffers,
 };
 use super::telemetry::{counter_delta, device_io_deltas, proc_io_deltas};
 use crate::domain::{
@@ -17,14 +20,13 @@ use crate::output::{
     log, print_transfer_columns_header, print_transfer_progress_bars, TransferEtaEstimator,
 };
 use crate::plan::{
-    map_dir_dest_path, map_dir_dest_relative_path, normalize_rel, regular_file_collision_change,
-    regular_file_relation_change, rel_matches_prefix,
+    map_dir_dest_path, map_dir_dest_relative_path, regular_file_collision_change,
+    regular_file_relation_change,
 };
 use crate::runtime::{
     acquire_file_write_permit, inflight_max_bytes_for_media, symlink_targets_equal,
     transfer_profile_key,
 };
-use jwalk::WalkDir;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::fs;
@@ -49,12 +51,12 @@ fn remember_transfer_error(
     }
 }
 
-fn hardlink_publication_groups(
-    manifest: &TransferManifest,
-) -> FxHashMap<(u64, u64), Mutex<Option<PathBuf>>> {
+type Publication = Mutex<Option<(PathBuf, super::copy_engine::PublishedId)>>;
+
+fn hardlink_publication_groups(manifest: &TransferManifest) -> FxHashMap<(u64, u64), Publication> {
     let mut groups = FxHashMap::default();
     for entry in &manifest.copy_files {
-        if !entry.is_symlink && entry.nlink > 1 {
+        if entry.can_publish_hardlink() {
             groups
                 .entry((entry.dev, entry.ino))
                 .or_insert_with(|| Mutex::new(None));
@@ -64,11 +66,11 @@ fn hardlink_publication_groups(
 }
 
 pub(crate) fn run_rust_transfer(
+    devices: &fsx::storage::Devices,
     src_path: &Path,
     dst_path: &Path,
     include_root: bool,
     src_obj_kind: SrcObjKind,
-    _is_move: bool,
     requested_mode: TransferMode,
     planned_bytes: u64,
     manifest: Option<&TransferManifest>,
@@ -76,7 +78,6 @@ pub(crate) fn run_rust_transfer(
     replace_dest_symlink: bool,
     merge_collision_policy: MergeCollisionPolicy,
     sync_mode: bool,
-    exclude_rel: Option<&str>,
     verify: bool,
 ) -> TransferOutcome {
     super::copy_engine::install_interrupt_handler();
@@ -114,7 +115,9 @@ pub(crate) fn run_rust_transfer(
     print_transfer_columns_header();
     let io_window_for_avg = ProcessIoWindow::from_pid(std::process::id());
     let io_start_counters = io_window_for_avg.current_totals();
-    let device_window_for_avg = Arc::new(DeviceIoWindow::from_local_paths(src_path, dst_path));
+    let device_window_for_avg = Arc::new(DeviceIoWindow::from_local_paths(
+        devices, src_path, dst_path,
+    ));
     let device_start_totals = device_window_for_avg.current_totals();
     let transfer_start_for_ticker = transfer_start;
     let io_start_counters_for_ticker = io_start_counters;
@@ -328,6 +331,18 @@ pub(crate) fn run_rust_transfer(
             };
             let dst_size = dst_meta.as_ref().map(|m| m.len());
             let dst_mtime = dst_meta.as_ref().and_then(|m| m.modified().ok());
+            let dst_mtime = if merge_collision_policy.predicates.newer {
+                dst_mtime
+            } else {
+                crate::plan::comparison_mtime(
+                    || src.to_owned(),
+                    dst,
+                    src_meta.len(),
+                    src_mtime,
+                    dst_size,
+                    dst_mtime,
+                )
+            };
             let mut needs_copy = regular_file_collision_change(
                 merge_collision_policy,
                 src_meta.len(),
@@ -358,33 +373,23 @@ pub(crate) fn run_rust_transfer(
             if needs_copy {
                 let _permit =
                     acquire_file_write_permit(inflight_limiter.as_ref(), src_meta.len(), media);
-                let copy_result = if dst_is_symlink && !replace_dest_symlink {
-                    copy_file_preserve_with_progress_buffer(
-                        src,
-                        dst,
-                        media,
-                        &mut copy_buffer,
-                        |n| {
-                            done.fetch_add(n, Ordering::Relaxed);
-                        },
-                    )
-                } else {
-                    copy_file_preserve_atomic_with_progress_buffer(
-                        src,
-                        dst,
-                        media,
-                        &mut copy_buffer,
-                        |n| {
-                            done.fetch_add(n, Ordering::Relaxed);
-                        },
-                    )
-                };
+                let copy_result = copy_file_preserve_atomic_with_progress_buffer(
+                    src,
+                    dst,
+                    media,
+                    &mut copy_buffer,
+                    dst_is_symlink && !replace_dest_symlink,
+                    verify.then_some(&mut verification_buffers),
+                    |n| {
+                        done.fetch_add(n, Ordering::Relaxed);
+                    },
+                );
                 if let Err(err) = copy_result {
                     remember_transfer_error(&transfer_errors, "copy file", src, &err);
                     finish_transfer!(1);
                 }
             }
-            if verify {
+            if verify && !needs_copy {
                 if let Err(err) =
                     verify_regular_file_pair_with_buffers(src, dst, &mut verification_buffers)
                 {
@@ -398,6 +403,15 @@ pub(crate) fn run_rust_transfer(
             }
         }
         SrcObjKind::Dir => {
+            let Some(m) = manifest else {
+                remember_transfer_error(
+                    &transfer_errors,
+                    "load transfer plan",
+                    src_path,
+                    &io::Error::other("missing directory manifest"),
+                );
+                finish_transfer!(1);
+            };
             let src_root = src_path;
             let dst_base = dst_path;
             let Some(src_base) = src_root.file_name() else {
@@ -429,15 +443,39 @@ pub(crate) fn run_rust_transfer(
                 finish_transfer!(1);
             }
 
-            if let Some(m) = manifest {
-                let dir_paths: FxHashMap<&str, &Path> = m
-                    .dir_times
-                    .iter()
-                    .map(|entry| (entry.rel.as_str(), entry.relative_path.as_path()))
-                    .collect();
-                for (dir_index, rel) in m.dirs.iter().enumerate() {
-                    let dst_dir = dir_paths
-                        .get(rel.as_str())
+            for (dir_index, relative) in m.dirs.iter().enumerate() {
+                let dst_dir =
+                    map_dir_dest_relative_path(include_root, src_base, relative, dst_base);
+                if let Err(err) = ensure_directory_target(&dst_dir, sync_mode) {
+                    remember_transfer_error(
+                        &transfer_errors,
+                        "create destination directory",
+                        &dst_dir,
+                        &err,
+                    );
+                    finish_transfer!(1);
+                }
+                eta_progress.mark_dir();
+                if let Some(workload) = eta_workload.as_ref() {
+                    workload.mark_operation(usize::from(include_root) + dir_index);
+                }
+            }
+            let hardlink_groups = hardlink_publication_groups(m);
+            let copy_one =
+                |(buffer, verification): &mut (Vec<u8>, VerificationBuffers),
+                 (file_index, entry): (usize, &crate::domain::ManifestFileEntry)| {
+                    let src_file = entry.source_path.clone().unwrap_or_else(|| {
+                        entry
+                            .relative_path
+                            .as_deref()
+                            .map(|path| src_root.join(path))
+                            .unwrap_or_else(|| src_root.join(entry.rel.as_ref()))
+                    });
+                    let exact_relative_path = entry
+                        .relative_path
+                        .as_deref()
+                        .or_else(|| src_file.strip_prefix(src_root).ok());
+                    let dst_item = exact_relative_path
                         .map(|relative_path| {
                             map_dir_dest_relative_path(
                                 include_root,
@@ -447,809 +485,310 @@ pub(crate) fn run_rust_transfer(
                             )
                         })
                         .unwrap_or_else(|| {
-                            map_dir_dest_path(include_root, src_base, rel, dst_base)
+                            map_dir_dest_path(include_root, src_base, &entry.rel, dst_base)
                         });
-                    if let Err(err) = ensure_directory_target(&dst_dir, sync_mode) {
+                    let src_md = match fs::symlink_metadata(&src_file) {
+                        Ok(md) => md,
+                        Err(err) => {
+                            remember_transfer_error(
+                                &transfer_errors,
+                                "read source metadata",
+                                &src_file,
+                                &err,
+                            );
+                            return false;
+                        }
+                    };
+                    let dst_lmd = match dst_item.symlink_metadata() {
+                        Ok(_) if entry.destination_new => {
+                            remember_transfer_error(
+                                &transfer_errors,
+                                "check destination",
+                                &dst_item,
+                                &io::Error::other("destination appeared after preview"),
+                            );
+                            return false;
+                        }
+                        Ok(md) => Some(md),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                        Err(e) => {
+                            remember_transfer_error(
+                                &transfer_errors,
+                                "read destination metadata",
+                                &dst_item,
+                                &e,
+                            );
+                            return false;
+                        }
+                    };
+                    if dst_lmd.as_ref().is_some_and(fs::Metadata::is_dir) && !sync_mode {
+                        let err = io::Error::new(io::ErrorKind::IsADirectory, "Is a directory");
+                        remember_transfer_error(&transfer_errors, "copy file", &src_file, &err);
+                        return false;
+                    }
+                    if !super::rename::matches_plan(entry, &src_md) {
                         remember_transfer_error(
                             &transfer_errors,
-                            "create destination directory",
-                            &dst_dir,
-                            &err,
+                            "validate source",
+                            &src_file,
+                            &io::Error::other("source changed after preview"),
                         );
-                        finish_transfer!(1);
+                        return false;
                     }
-                    eta_progress.mark_dir();
-                    if let Some(workload) = eta_workload.as_ref() {
-                        workload.mark_operation(usize::from(include_root) + dir_index);
+                    let follows = !entry.is_symlink
+                        && !sync_mode
+                        && !replace_dest_symlink
+                        && dst_lmd.as_ref().is_some_and(fs::Metadata::is_symlink);
+                    if follows != entry.follow_destination_link {
+                        remember_transfer_error(
+                            &transfer_errors,
+                            "validate destination",
+                            &dst_item,
+                            &io::Error::other("destination link changed after preview"),
+                        );
+                        return false;
                     }
-                }
-                let hardlink_groups = hardlink_publication_groups(m);
-                let copy_ok = m
-                    .copy_files
-                    .par_iter()
-                    .enumerate()
-                    .map_init(
-                        || (Vec::new(), VerificationBuffers::default()),
-                        |(buffer, verification), (file_index, entry)| {
-                            let src_file = entry.source_path.clone().unwrap_or_else(|| {
-                                entry
-                                    .relative_path
-                                    .as_deref()
-                                    .map(|path| src_root.join(path))
-                                    .unwrap_or_else(|| src_root.join(entry.rel.as_ref()))
-                            });
-                            let exact_relative_path = entry
-                                .relative_path
-                                .as_deref()
-                                .or_else(|| src_file.strip_prefix(src_root).ok());
-                            let dst_item = exact_relative_path
-                                .map(|relative_path| {
-                                    map_dir_dest_relative_path(
-                                        include_root,
-                                        src_base,
-                                        relative_path,
-                                        dst_base,
-                                    )
-                                })
-                                .unwrap_or_else(|| {
-                                    map_dir_dest_path(include_root, src_base, &entry.rel, dst_base)
-                                });
-                            let src_md = match fs::symlink_metadata(&src_file) {
-                                Ok(md) => md,
+                    let hardlink_key = entry
+                        .can_publish_hardlink()
+                        .then_some((entry.dev, entry.ino));
+                    // Members of one identity wait until its anchor is
+                    // published and verified. Independent identities do not
+                    // block each other's copy or verification.
+                    let mut publication = hardlink_key
+                        .and_then(|key| hardlink_groups.get(&key))
+                        .map(|group| {
+                            group
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        });
+                    if let Some((anchor, id)) =
+                        publication.as_ref().and_then(|guard| guard.as_ref())
+                    {
+                        match copy_hardlink_atomic(
+                            anchor,
+                            *id,
+                            &dst_item,
+                            verify.then_some((&src_file as &Path, &mut *verification)),
+                        ) {
+                            Ok(()) => {
+                                eta_progress.mark_file(0);
+                                if let Some(workload) = eta_workload.as_ref() {
+                                    workload.mark_operation(
+                                        usize::from(include_root) + m.dirs.len() + file_index,
+                                    );
+                                }
+                                return true;
+                            }
+                            Err(err) => {
+                                remember_transfer_error(
+                                    &transfer_errors,
+                                    "create hardlink",
+                                    &dst_item,
+                                    &err,
+                                );
+                                return false;
+                            }
+                        }
+                    }
+                    if src_md.file_type().is_symlink() {
+                        let result = copy_symlink_atomic(&src_file, &dst_item);
+                        match result {
+                            Ok(()) => {
+                                eta_progress.mark_file(0);
+                                if let Some(workload) = eta_workload.as_ref() {
+                                    workload.mark_operation(
+                                        usize::from(include_root) + m.dirs.len() + file_index,
+                                    );
+                                }
+                                true
+                            }
+                            Err(err) => {
+                                remember_transfer_error(
+                                    &transfer_errors,
+                                    "copy symlink",
+                                    &src_file,
+                                    &err,
+                                );
+                                false
+                            }
+                        }
+                    } else if src_md.is_file() {
+                        let src_mtime = src_md.modified().ok();
+                        let dst_is_symlink = dst_lmd
+                            .as_ref()
+                            .map(|md| md.file_type().is_symlink())
+                            .unwrap_or(false);
+                        let dst_exists = dst_lmd.is_some();
+                        let dst_is_regular_file = dst_lmd
+                            .as_ref()
+                            .map(|md| md.file_type().is_file())
+                            .unwrap_or(false);
+                        let dst_meta = if !dst_is_symlink {
+                            dst_lmd
+                        } else if replace_dest_symlink {
+                            None
+                        } else {
+                            fs::metadata(&dst_item).ok()
+                        };
+                        let dst_size = dst_meta.as_ref().map(|m| m.len());
+                        let dst_mtime = dst_meta.as_ref().and_then(|m| m.modified().ok());
+                        let dst_mtime = if merge_collision_policy.predicates.newer {
+                            dst_mtime
+                        } else {
+                            crate::plan::comparison_mtime(
+                                || src_file.to_owned(),
+                                &dst_item,
+                                src_md.len(),
+                                src_mtime,
+                                dst_size,
+                                dst_mtime,
+                            )
+                        };
+                        let mut needs_copy = if sync_mode {
+                            regular_file_relation_change(
+                                src_md.len(),
+                                src_mtime,
+                                dst_is_regular_file,
+                                dst_size,
+                                dst_mtime,
+                            )
+                            .is_some()
+                        } else {
+                            regular_file_collision_change(
+                                merge_collision_policy,
+                                src_md.len(),
+                                src_mtime,
+                                dst_exists,
+                                dst_size,
+                                dst_mtime,
+                            )
+                            .is_some()
+                        };
+                        if !needs_copy
+                            && !sync_mode
+                            && merge_collision_policy.requires_content_identity_check()
+                            && dst_is_regular_file
+                            && !dst_is_symlink
+                        {
+                            match regular_file_contents_equal(&src_file, &dst_item) {
+                                Ok(equal) => needs_copy = !equal,
                                 Err(err) => {
                                     remember_transfer_error(
                                         &transfer_errors,
-                                        "read source metadata",
+                                        "compare file contents",
                                         &src_file,
                                         &err,
                                     );
                                     return false;
                                 }
-                            };
-                            if fs::symlink_metadata(&dst_item)
-                                .map(|meta| meta.file_type().is_dir())
-                                .unwrap_or(false)
-                                && !sync_mode
-                            {
-                                let err =
-                                    io::Error::new(io::ErrorKind::IsADirectory, "Is a directory");
+                            }
+                        }
+                        if !needs_copy {
+                            if verify {
+                                if let Err(err) = verify_regular_file_pair_with_buffers(
+                                    &src_file,
+                                    &dst_item,
+                                    verification,
+                                ) {
+                                    remember_transfer_error(
+                                        &transfer_errors,
+                                        "verify file",
+                                        &src_file,
+                                        &err,
+                                    );
+                                    return false;
+                                }
+                            }
+                            eta_progress.mark_file(src_md.len());
+                            if let Some(workload) = eta_workload.as_ref() {
+                                workload.mark_operation(
+                                    usize::from(include_root) + m.dirs.len() + file_index,
+                                );
+                            }
+                            return true;
+                        }
+                        let _permit = acquire_file_write_permit(
+                            inflight_limiter.as_ref(),
+                            src_md.len(),
+                            media,
+                        );
+                        let result = copy_file_preserve_atomic_with_progress_buffer(
+                            &src_file,
+                            &dst_item,
+                            media,
+                            buffer,
+                            follows,
+                            verify.then_some(&mut *verification),
+                            |n| {
+                                done.fetch_add(n, Ordering::Relaxed);
+                            },
+                        );
+                        match result {
+                            Ok(id) => {
+                                if let (Some(guard), Some(id)) = (publication.as_mut(), id) {
+                                    **guard = Some((dst_item.clone(), id));
+                                }
+                                eta_progress.mark_file(src_md.len());
+                                if let Some(workload) = eta_workload.as_ref() {
+                                    workload.mark_operation(
+                                        usize::from(include_root) + m.dirs.len() + file_index,
+                                    );
+                                }
+                                true
+                            }
+                            Err(err) => {
                                 remember_transfer_error(
                                     &transfer_errors,
                                     "copy file",
                                     &src_file,
                                     &err,
                                 );
-                                return false;
+                                false
                             }
-                            let hardlink_key = (!entry.is_symlink && entry.nlink > 1)
-                                .then_some((entry.dev, entry.ino));
-                            // Members of one identity wait until its anchor is
-                            // published and verified. Independent identities do not
-                            // block each other's copy or verification.
-                            let mut publication = hardlink_key
-                                .and_then(|key| hardlink_groups.get(&key))
-                                .map(|group| {
-                                    group
-                                        .lock()
-                                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                });
-                            if let Some(anchor) =
-                                publication.as_ref().and_then(|guard| guard.as_ref())
-                            {
-                                match copy_hardlink_atomic(anchor, &dst_item) {
-                                    Ok(()) => {
-                                        if verify {
-                                            if let Err(err) = verify_regular_file_pair_with_buffers(
-                                                &src_file,
-                                                &dst_item,
-                                                verification,
-                                            ) {
-                                                remember_transfer_error(
-                                                    &transfer_errors,
-                                                    "verify hardlink",
-                                                    &src_file,
-                                                    &err,
-                                                );
-                                                return false;
-                                            }
-                                        }
-                                        eta_progress.mark_file(0);
-                                        if let Some(workload) = eta_workload.as_ref() {
-                                            workload.mark_operation(
-                                                usize::from(include_root)
-                                                    + m.dirs.len()
-                                                    + file_index,
-                                            );
-                                        }
-                                        return true;
-                                    }
-                                    Err(err) => {
-                                        remember_transfer_error(
-                                            &transfer_errors,
-                                            "create hardlink",
-                                            &dst_item,
-                                            &err,
-                                        );
-                                        return false;
-                                    }
-                                }
-                            }
-                            if src_md.file_type().is_symlink() {
-                                let result = copy_symlink_atomic(&src_file, &dst_item);
-                                match result {
-                                    Ok(()) => {
-                                        eta_progress.mark_file(0);
-                                        if let Some(workload) = eta_workload.as_ref() {
-                                            workload.mark_operation(
-                                                usize::from(include_root)
-                                                    + m.dirs.len()
-                                                    + file_index,
-                                            );
-                                        }
-                                        true
-                                    }
-                                    Err(err) => {
-                                        remember_transfer_error(
-                                            &transfer_errors,
-                                            "copy symlink",
-                                            &src_file,
-                                            &err,
-                                        );
-                                        false
-                                    }
-                                }
-                            } else if src_md.is_file() {
-                                let src_mtime = src_md.modified().ok();
-                                let dst_lmd = fs::symlink_metadata(&dst_item).ok();
-                                let dst_is_symlink = dst_lmd
-                                    .as_ref()
-                                    .map(|md| md.file_type().is_symlink())
-                                    .unwrap_or(false);
-                                let dst_exists = dst_lmd.is_some();
-                                let dst_is_regular_file = dst_lmd
-                                    .as_ref()
-                                    .map(|md| md.file_type().is_file())
-                                    .unwrap_or(false);
-                                let dst_meta = if replace_dest_symlink && dst_is_symlink {
-                                    None
-                                } else {
-                                    fs::metadata(&dst_item).ok()
-                                };
-                                let dst_size = dst_meta.as_ref().map(|m| m.len());
-                                let dst_mtime = dst_meta.as_ref().and_then(|m| m.modified().ok());
-                                let mut needs_copy = if sync_mode {
-                                    regular_file_relation_change(
-                                        src_md.len(),
-                                        src_mtime,
-                                        dst_is_regular_file,
-                                        dst_size,
-                                        dst_mtime,
-                                    )
-                                    .is_some()
-                                } else {
-                                    regular_file_collision_change(
-                                        merge_collision_policy,
-                                        src_md.len(),
-                                        src_mtime,
-                                        dst_exists,
-                                        dst_size,
-                                        dst_mtime,
-                                    )
-                                    .is_some()
-                                };
-                                if !needs_copy
-                                    && !sync_mode
-                                    && merge_collision_policy.requires_content_identity_check()
-                                    && dst_is_regular_file
-                                    && !dst_is_symlink
-                                {
-                                    match regular_file_contents_equal(&src_file, &dst_item) {
-                                        Ok(equal) => needs_copy = !equal,
-                                        Err(err) => {
-                                            remember_transfer_error(
-                                                &transfer_errors,
-                                                "compare file contents",
-                                                &src_file,
-                                                &err,
-                                            );
-                                            return false;
-                                        }
-                                    }
-                                }
-                                if !needs_copy {
-                                    if verify {
-                                        if let Err(err) = verify_regular_file_pair_with_buffers(
-                                            &src_file,
-                                            &dst_item,
-                                            verification,
-                                        ) {
-                                            remember_transfer_error(
-                                                &transfer_errors,
-                                                "verify file",
-                                                &src_file,
-                                                &err,
-                                            );
-                                            return false;
-                                        }
-                                    }
-                                    eta_progress.mark_file(src_md.len());
-                                    if let Some(workload) = eta_workload.as_ref() {
-                                        workload.mark_operation(
-                                            usize::from(include_root) + m.dirs.len() + file_index,
-                                        );
-                                    }
-                                    return true;
-                                }
-                                let _permit = acquire_file_write_permit(
-                                    inflight_limiter.as_ref(),
-                                    src_md.len(),
-                                    media,
-                                );
-                                let result = if sync_mode || replace_dest_symlink || !dst_is_symlink
-                                {
-                                    copy_file_preserve_atomic_with_progress_buffer(
-                                        &src_file,
-                                        &dst_item,
-                                        media,
-                                        buffer,
-                                        |n| {
-                                            done.fetch_add(n, Ordering::Relaxed);
-                                        },
-                                    )
-                                    .map(|_| ())
-                                } else {
-                                    copy_file_preserve_with_progress_buffer(
-                                        &src_file,
-                                        &dst_item,
-                                        media,
-                                        buffer,
-                                        |n| {
-                                            done.fetch_add(n, Ordering::Relaxed);
-                                        },
-                                    )
-                                    .map(|_| ())
-                                };
-                                match result {
-                                    Ok(()) => {
-                                        if verify {
-                                            if let Err(err) = verify_regular_file_pair_with_buffers(
-                                                &src_file,
-                                                &dst_item,
-                                                verification,
-                                            ) {
-                                                remember_transfer_error(
-                                                    &transfer_errors,
-                                                    "verify file",
-                                                    &src_file,
-                                                    &err,
-                                                );
-                                                return false;
-                                            }
-                                        }
-                                        if let Some(guard) = publication.as_mut() {
-                                            if guard.is_none() {
-                                                **guard = Some(dst_item.clone());
-                                            }
-                                        }
-                                        eta_progress.mark_file(src_md.len());
-                                        if let Some(workload) = eta_workload.as_ref() {
-                                            workload.mark_operation(
-                                                usize::from(include_root)
-                                                    + m.dirs.len()
-                                                    + file_index,
-                                            );
-                                        }
-                                        true
-                                    }
-                                    Err(err) => {
-                                        remember_transfer_error(
-                                            &transfer_errors,
-                                            "copy file",
-                                            &src_file,
-                                            &err,
-                                        );
-                                        false
-                                    }
-                                }
-                            } else {
-                                true
-                            }
-                        },
-                    )
-                    .reduce(|| true, |a, b| a && b);
-                if !copy_ok {
-                    finish_transfer!(1);
-                }
-                if let Err(err) = preserve_directory_times_tree(
-                    src_root,
-                    dst_base,
-                    include_root,
-                    src_base,
-                    manifest.map(|m| m.dir_times.as_slice()),
-                ) {
-                    remember_transfer_error(
-                        &transfer_errors,
-                        "preserve directory metadata",
-                        src_root,
-                        &err,
-                    );
-                    finish_transfer!(1);
-                }
-                eta_progress.mark_metadata(m.dir_times.len() as u64);
-                if let Some(workload) = eta_workload.as_ref() {
-                    let metadata_start =
-                        usize::from(include_root) + m.dirs.len() + m.copy_files.len();
-                    for index in 0..m.dir_times.len() {
-                        workload.mark_operation(metadata_start + index);
-                    }
-                }
-            } else {
-                let mut entries: Vec<PathBuf> = Vec::new();
-                for result in WalkDir::new(src_root)
-                    .sort(false)
-                    .skip_hidden(false)
-                    .parallelism(jwalk::Parallelism::Serial)
-                    .into_iter()
-                {
-                    let entry = match result {
-                        Ok(entry) => entry,
-                        Err(error) => {
-                            let error = io::Error::other(error.to_string());
-                            remember_transfer_error(
-                                &transfer_errors,
-                                "traverse source",
-                                src_root,
-                                &error,
-                            );
-                            finish_transfer!(1);
                         }
-                    };
-                    if let Some(error) = entry.read_children_error.as_ref() {
-                        let error = io::Error::other(error.to_string());
-                        remember_transfer_error(
-                            &transfer_errors,
-                            "read source directory",
-                            &entry.path(),
-                            &error,
-                        );
-                        finish_transfer!(1);
-                    }
-                    entries.push(entry.path().to_path_buf());
-                }
-                entries.sort();
-
-                for p in entries {
-                    if p == src_root {
-                        continue;
-                    }
-                    let relative_path = p.strip_prefix(src_root).unwrap_or(Path::new(""));
-                    let rel = normalize_rel(relative_path);
-                    if exclude_rel
-                        .map(|prefix| rel_matches_prefix(&rel, prefix))
-                        .unwrap_or(false)
-                    {
-                        continue;
-                    }
-                    let dst_item =
-                        map_dir_dest_relative_path(include_root, src_base, relative_path, dst_base);
-                    let md = match fs::symlink_metadata(&p) {
-                        Ok(v) => v,
-                        Err(_) => finish_transfer!(1),
-                    };
-                    if md.is_dir() {
-                        if fs::create_dir_all(&dst_item).is_err() {
-                            finish_transfer!(1);
-                        }
-                        eta_progress.mark_dir();
-                        continue;
-                    }
-                    if md.file_type().is_symlink() {
-                        let needs_copy = !symlink_targets_equal(&p, &dst_item);
-                        if needs_copy && copy_symlink_atomic(&p, &dst_item).is_err() {
-                            finish_transfer!(1);
-                        }
-                        eta_progress.mark_file(0);
-                        continue;
-                    }
-                    if !md.is_file() {
-                        continue;
-                    }
-                    let src_mtime = md.modified().ok();
-                    let dst_lmd = fs::symlink_metadata(&dst_item).ok();
-                    let dst_is_symlink = dst_lmd
-                        .as_ref()
-                        .map(|meta| meta.file_type().is_symlink())
-                        .unwrap_or(false);
-                    let dst_exists = dst_lmd.is_some();
-                    let dst_meta = if replace_dest_symlink && dst_is_symlink {
-                        None
                     } else {
-                        fs::metadata(&dst_item).ok()
-                    };
-                    let dst_size = dst_meta.as_ref().map(|m| m.len());
-                    let dst_mtime = dst_meta.as_ref().and_then(|m| m.modified().ok());
-                    let needs_copy = regular_file_collision_change(
-                        merge_collision_policy,
-                        md.len(),
-                        src_mtime,
-                        dst_exists,
-                        dst_size,
-                        dst_mtime,
-                    )
-                    .is_some();
-                    if needs_copy {
-                        let _permit =
-                            acquire_file_write_permit(inflight_limiter.as_ref(), md.len(), media);
-                        let copy_result = if dst_is_symlink && !replace_dest_symlink {
-                            copy_file_preserve_with_progress_buffer(
-                                &p,
-                                &dst_item,
-                                media,
-                                &mut copy_buffer,
-                                |n| {
-                                    done.fetch_add(n, Ordering::Relaxed);
-                                },
-                            )
-                        } else {
-                            copy_file_preserve_atomic_with_progress_buffer(
-                                &p,
-                                &dst_item,
-                                media,
-                                &mut copy_buffer,
-                                |n| {
-                                    done.fetch_add(n, Ordering::Relaxed);
-                                },
-                            )
-                        };
-                        if copy_result.is_err() {
-                            finish_transfer!(1);
-                        }
+                        true
                     }
-                    if verify {
-                        if let Err(err) = verify_regular_file_pair_with_buffers(
-                            &p,
-                            &dst_item,
-                            &mut verification_buffers,
-                        ) {
-                            remember_transfer_error(&transfer_errors, "verify file", &p, &err);
-                            finish_transfer!(1);
-                        }
-                    }
-                    eta_progress.mark_file(md.len());
+                };
+            let count = m.copy_files.len();
+            let copy_ok = if count <= 1 || (count < 8 && planned_bytes < 1024 * 1024) {
+                let mut scratch = (copy_buffer, verification_buffers);
+                let mut ok = true;
+                for pair in m.copy_files.iter().enumerate() {
+                    ok &= copy_one(&mut scratch, pair);
                 }
-                if let Err(err) = preserve_directory_times_tree(
+                ok
+            } else {
+                crate::runtime::configure_rayon_threads_for_media(media, count);
+                m.copy_files
+                    .par_iter()
+                    .enumerate()
+                    .map_init(|| (Vec::new(), VerificationBuffers::default()), copy_one)
+                    .reduce(|| true, |a, b| a && b)
+            };
+            if !copy_ok {
+                finish_transfer!(1);
+            }
+            if let Err(err) =
+                preserve_directory_times_tree(dst_base, include_root, src_base, &m.dir_times)
+            {
+                remember_transfer_error(
+                    &transfer_errors,
+                    "preserve directory metadata",
                     src_root,
-                    dst_base,
-                    include_root,
-                    src_base,
-                    manifest.map(|m| m.dir_times.as_slice()),
-                ) {
-                    remember_transfer_error(
-                        &transfer_errors,
-                        "preserve directory metadata",
-                        src_root,
-                        &err,
-                    );
-                    finish_transfer!(1);
+                    &err,
+                );
+                finish_transfer!(1);
+            }
+            eta_progress.mark_metadata(m.dir_times.len() as u64);
+            if let Some(workload) = eta_workload.as_ref() {
+                let metadata_start = usize::from(include_root) + m.dirs.len() + m.copy_files.len();
+                for index in 0..m.dir_times.len() {
+                    workload.mark_operation(metadata_start + index);
                 }
             }
         }
     }
 
     finish_transfer!(0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::domain::DstObjKind;
-    use crate::plan::{pre_scan_directory, pre_scan_file};
-    use std::ffi::OsString;
-    use std::os::unix::ffi::OsStringExt;
-    use std::os::unix::fs::MetadataExt;
-    use tempfile::tempdir;
-
-    fn hardlink_manifest(source: &Path, destination: &Path) -> TransferManifest {
-        pre_scan_directory(
-            source,
-            destination,
-            false,
-            true,
-            false,
-            false,
-            false,
-            false,
-            false,
-            MergeCollisionPolicy::default(),
-            None,
-            None,
-            false,
-        )
-        .transfer_manifest
-        .unwrap()
-    }
-
-    #[test]
-    fn hardlink_publication_locks_are_shared_only_within_an_identity() {
-        let root = tempdir().unwrap();
-        let source = root.path().join("source");
-        let destination = root.path().join("destination");
-        fs::create_dir(&source).unwrap();
-        fs::write(source.join("a1"), b"group-a").unwrap();
-        fs::hard_link(source.join("a1"), source.join("a2")).unwrap();
-        fs::write(source.join("b1"), b"group-b").unwrap();
-        fs::hard_link(source.join("b1"), source.join("b2")).unwrap();
-        let manifest = hardlink_manifest(&source, &destination);
-        let groups = hardlink_publication_groups(&manifest);
-        assert_eq!(groups.len(), 2);
-        let a = fs::metadata(source.join("a1")).unwrap();
-        let b = fs::metadata(source.join("b1")).unwrap();
-        let group_a = &groups[&(a.dev(), a.ino())];
-        let group_b = &groups[&(b.dev(), b.ino())];
-        let mut unpublished = group_a.lock().unwrap();
-        assert!(unpublished.is_none());
-        assert!(group_a.try_lock().is_err());
-        assert!(group_b.try_lock().is_ok());
-        *unpublished = Some(destination.join("published-anchor"));
-        drop(unpublished);
-        assert_eq!(
-            group_a.lock().unwrap().as_ref(),
-            Some(&destination.join("published-anchor"))
-        );
-    }
-
-    #[test]
-    fn independent_hardlink_groups_publish_and_verify_with_multiple_workers() {
-        let root = tempdir().unwrap();
-        let source = root.path().join("source");
-        let destination = root.path().join("destination");
-        fs::create_dir(&source).unwrap();
-        fs::create_dir(&destination).unwrap();
-        for (group, payload) in [("a", b"group-a"), ("b", b"group-b")] {
-            fs::write(source.join(format!("{group}0")), payload).unwrap();
-            for index in 1..16 {
-                fs::hard_link(
-                    source.join(format!("{group}0")),
-                    source.join(format!("{group}{index}")),
-                )
-                .unwrap();
-            }
-        }
-        let manifest = hardlink_manifest(&source, &destination);
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap();
-        let result = pool.install(|| {
-            run_rust_transfer(
-                &source,
-                &destination,
-                false,
-                SrcObjKind::Dir,
-                false,
-                TransferMode::Copy,
-                32 * 7,
-                Some(&manifest),
-                MediaKind::Other,
-                false,
-                MergeCollisionPolicy::default(),
-                false,
-                None,
-                true,
-            )
-        });
-        assert_eq!(result.rc, 0);
-        let a = fs::metadata(destination.join("a0")).unwrap();
-        let b = fs::metadata(destination.join("b0")).unwrap();
-        assert_ne!((a.dev(), a.ino()), (b.dev(), b.ino()));
-        for (group, anchor, payload) in [("a", &a, b"group-a"), ("b", &b, b"group-b")] {
-            for index in 0..16 {
-                let path = destination.join(format!("{group}{index}"));
-                assert_eq!(fs::read(&path).unwrap(), payload);
-                let metadata = fs::metadata(path).unwrap();
-                assert_eq!(
-                    (metadata.dev(), metadata.ino()),
-                    (anchor.dev(), anchor.ino())
-                );
-            }
-        }
-        assert!(!fs::read_dir(&destination).unwrap().any(|entry| {
-            entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".copy-rs-partial-")
-        }));
-    }
-
-    #[test]
-    fn failed_hardlink_member_preserves_its_destination_and_other_groups() {
-        let root = tempdir().unwrap();
-        let source = root.path().join("source");
-        let destination = root.path().join("destination");
-        fs::create_dir(&source).unwrap();
-        fs::create_dir(&destination).unwrap();
-        for group in ["a", "b"] {
-            fs::write(source.join(format!("{group}1")), group.as_bytes()).unwrap();
-            fs::hard_link(
-                source.join(format!("{group}1")),
-                source.join(format!("{group}2")),
-            )
-            .unwrap();
-        }
-        let manifest = hardlink_manifest(&source, &destination);
-        fs::write(destination.join("a1"), b"previous destination").unwrap();
-        fs::remove_file(source.join("a1")).unwrap();
-        let result = run_rust_transfer(
-            &source,
-            &destination,
-            false,
-            SrcObjKind::Dir,
-            false,
-            TransferMode::Copy,
-            4,
-            Some(&manifest),
-            MediaKind::Other,
-            false,
-            MergeCollisionPolicy::default(),
-            false,
-            None,
-            true,
-        );
-        assert_eq!(result.rc, 1);
-        assert_eq!(
-            fs::read(destination.join("a1")).unwrap(),
-            b"previous destination"
-        );
-        assert_eq!(fs::read(destination.join("b1")).unwrap(), b"b");
-        assert_eq!(fs::read(destination.join("b2")).unwrap(), b"b");
-        assert_eq!(
-            fs::metadata(destination.join("b1")).unwrap().ino(),
-            fs::metadata(destination.join("b2")).unwrap().ino()
-        );
-    }
-
-    #[test]
-    fn non_utf8_file_root_keeps_exact_basename_in_preview_and_transfer() {
-        let td = tempdir().expect("tempdir");
-        let source_parent = td.path().join("source-parent");
-        let destination = td.path().join("destination");
-        fs::create_dir(&source_parent).expect("source parent");
-        fs::create_dir(&destination).expect("destination");
-        let source_name = OsString::from_vec(b"file-\xff".to_vec());
-        let source = source_parent.join(&source_name);
-        fs::write(&source, b"payload").expect("source file");
-
-        let scan = pre_scan_file(
-            &source,
-            &destination,
-            DstObjKind::DirExisting,
-            true,
-            true,
-            false,
-            MergeCollisionPolicy::default(),
-            true,
-        );
-        assert!(scan.scan_complete);
-        assert_eq!(scan.change_preview.len(), 1);
-        assert_eq!(scan.change_preview[0].rel, "file-%FF");
-
-        let outcome = run_rust_transfer(
-            &source,
-            &destination,
-            false,
-            SrcObjKind::File,
-            false,
-            TransferMode::Copy,
-            scan.planned_bytes,
-            None,
-            MediaKind::Other,
-            false,
-            MergeCollisionPolicy::default(),
-            false,
-            None,
-            false,
-        );
-        assert_eq!(outcome.rc, 0);
-        assert_eq!(
-            fs::read(destination.join(&source_name)).unwrap(),
-            b"payload"
-        );
-        assert!(!destination.join("source").exists());
-        assert!(!destination.join("file-%FF").exists());
-    }
-
-    #[test]
-    fn non_utf8_directory_root_keeps_exact_basename_in_preview_and_transfer() {
-        let td = tempdir().expect("tempdir");
-        let source_parent = td.path().join("source-parent");
-        let destination = td.path().join("destination");
-        fs::create_dir(&source_parent).expect("source parent");
-        fs::create_dir(&destination).expect("destination");
-        let source_name = OsString::from_vec(b"dir-\xff".to_vec());
-        let source = source_parent.join(&source_name);
-        fs::create_dir(&source).expect("source directory");
-        fs::write(source.join("payload"), b"directory payload").expect("source child");
-
-        let scan = pre_scan_directory(
-            &source,
-            &destination,
-            true,
-            true,
-            false,
-            true,
-            true,
-            false,
-            false,
-            MergeCollisionPolicy::default(),
-            None,
-            None,
-            false,
-        );
-        assert!(scan.scan_complete);
-        assert!(scan
-            .change_preview
-            .iter()
-            .any(|entry| entry.rel == "dir-%FF/"));
-        let manifest = scan.transfer_manifest.expect("transfer manifest");
-
-        let outcome = run_rust_transfer(
-            &source,
-            &destination,
-            true,
-            SrcObjKind::Dir,
-            false,
-            TransferMode::Copy,
-            scan.planned_bytes,
-            Some(&manifest),
-            MediaKind::Other,
-            false,
-            MergeCollisionPolicy::default(),
-            false,
-            None,
-            false,
-        );
-        assert_eq!(outcome.rc, 0);
-        assert_eq!(
-            fs::read(destination.join(&source_name).join("payload")).unwrap(),
-            b"directory payload"
-        );
-        assert!(!destination.join("dir-%FF").exists());
-    }
-
-    #[test]
-    fn non_manifest_transfer_keeps_exact_non_utf8_descendant_paths() {
-        let td = tempdir().expect("tempdir");
-        let source = td.path().join("source");
-        let destination = td.path().join("destination");
-        let child_name = OsString::from_vec(b"child-\xff".to_vec());
-        fs::create_dir(&source).expect("source directory");
-        fs::create_dir(&destination).expect("destination directory");
-        fs::create_dir(source.join(&child_name)).expect("non-UTF-8 child directory");
-        fs::write(source.join(&child_name).join("payload"), b"payload").expect("source child");
-
-        let outcome = run_rust_transfer(
-            &source,
-            &destination,
-            true,
-            SrcObjKind::Dir,
-            false,
-            TransferMode::Copy,
-            7,
-            None,
-            MediaKind::Other,
-            false,
-            MergeCollisionPolicy::default(),
-            false,
-            None,
-            false,
-        );
-
-        assert_eq!(outcome.rc, 0);
-        assert_eq!(
-            fs::read(destination.join("source").join(&child_name).join("payload")).unwrap(),
-            b"payload"
-        );
-        assert!(!destination.join("source").join("child-%FF").exists());
-    }
 }

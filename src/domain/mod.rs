@@ -177,10 +177,17 @@ pub(crate) struct ManifestFileEntry {
     pub(crate) size: u64,
     pub(crate) dev: u64,
     pub(crate) ino: u64,
-    #[allow(dead_code)]
     pub(crate) nlink: u64,
+    pub(crate) destination_new: bool,
+    pub(crate) follow_destination_link: bool,
     pub(crate) is_symlink: bool,
     pub(crate) mtime: Option<std::time::SystemTime>,
+}
+
+impl ManifestFileEntry {
+    pub(crate) fn can_publish_hardlink(&self) -> bool {
+        self.nlink > 1 && !self.is_symlink && !self.follow_destination_link
+    }
 }
 
 #[derive(Clone)]
@@ -213,7 +220,8 @@ pub(crate) struct ManifestDirTimeEntry {
 
 #[derive(Default, Clone)]
 pub(crate) struct TransferManifest {
-    pub(crate) dirs: Vec<String>,
+    /// Native names in parent-first order; never reinterpret escaped display text.
+    pub(crate) dirs: Vec<PathBuf>,
     pub(crate) dir_times: Vec<ManifestDirTimeEntry>,
     pub(crate) copy_files: Vec<ManifestFileEntry>,
     pub(crate) identical_files: Vec<ManifestFileEntry>,
@@ -223,6 +231,7 @@ pub(crate) struct TransferManifest {
 
 pub(crate) struct PreScan {
     pub(crate) scan_complete: bool,
+    pub(crate) uncollided_incomplete: bool,
     pub(crate) planned_bytes: u64,
     pub(crate) planned_bytes_exact: bool,
     pub(crate) total_regular_files: Option<u64>,
@@ -293,6 +302,7 @@ impl Default for PreScan {
     fn default() -> Self {
         Self {
             scan_complete: true,
+            uncollided_incomplete: false,
             planned_bytes: 0,
             planned_bytes_exact: true,
             total_regular_files: None,

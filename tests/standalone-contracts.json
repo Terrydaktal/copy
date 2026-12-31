@@ -2,6 +2,16 @@
   "owner": "copy",
   "requirements": [
     {
+      "id": "COPY-PUBLICATION",
+      "contract": "The confirmed plan controls rename membership, hardlink identities, transfer bytes and the winning destination contents. Changed source plans fail safely.",
+      "cases": ["test_integrity.Integrity"]
+    },
+    {
+      "id": "COPY-ROLLBACK",
+      "contract": "Refuse to publish or delete a reused staging name. If a directory arrives while replacing an old target, retain source, arrival and original rollback, reporting its path.",
+      "cases": ["test_copy_faults.CopyFaultIntegrationTests.test_directory_stage_reuse_keeps_prior_file_and_unrelated_arrival", "test_copy_faults.CopyFaultIntegrationTests.test_reused_staging_path_is_neither_published_nor_unlinked", "test_copy_faults.CopyFaultIntegrationTests.test_directory_arrival_preserves_original_source_and_replacement"]
+    },
+    {
       "id": "COPY-APP-VERSION",
       "contract": "The compiled --version, -V, ELF metadata and --build-info identify the same Copy version; transfer operands retain their meaning.",
       "cases": ["test_standalone.StandaloneContract.test_release_version_matches_app_history_and_embedded_metadata", "test_standalone.StandaloneContract.test_version_as_transfer_operand_is_not_a_version_request"]

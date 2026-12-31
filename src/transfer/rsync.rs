@@ -142,20 +142,20 @@ pub(crate) fn spawn_rsync_stderr_reader(
 }
 
 pub(crate) fn run_rsync_transfer(
+    devices: &fsx::storage::Devices,
     src_path: &str,
     dst_path: &str,
     planned_bytes: u64,
     use_sudo: bool,
-    remove_source_during: bool,
     delete_destination_extras: bool,
     collision_policy: RsyncCollisionPolicy,
 ) -> TransferOutcome {
     run_rsync_transfer_os(
+        devices,
         OsStr::new(src_path),
         OsStr::new(dst_path),
         planned_bytes,
         use_sudo,
-        remove_source_during,
         delete_destination_extras,
         collision_policy,
     )
@@ -165,7 +165,6 @@ fn rsync_command(
     src_path: &OsStr,
     dst_path: &OsStr,
     use_sudo: bool,
-    remove_source_during: bool,
     delete_destination_extras: bool,
     collision_policy: RsyncCollisionPolicy,
 ) -> Vec<OsString> {
@@ -181,9 +180,6 @@ fn rsync_command(
     if delete_destination_extras {
         cmd.push(OsString::from("--delete"));
     }
-    if remove_source_during {
-        cmd.push(OsString::from("--remove-source-files"));
-    }
     cmd.extend([
         OsString::from("--info=progress2,stats2,name0"),
         OsString::from("--"),
@@ -195,11 +191,11 @@ fn rsync_command(
 }
 
 pub(crate) fn run_rsync_transfer_os(
+    devices: &fsx::storage::Devices,
     src_path: &OsStr,
     dst_path: &OsStr,
     planned_bytes: u64,
     use_sudo: bool,
-    remove_source_during: bool,
     delete_destination_extras: bool,
     collision_policy: RsyncCollisionPolicy,
 ) -> TransferOutcome {
@@ -208,7 +204,6 @@ pub(crate) fn run_rsync_transfer_os(
         src_path,
         dst_path,
         use_sudo,
-        remove_source_during,
         delete_destination_extras,
         collision_policy,
     );
@@ -242,7 +237,8 @@ pub(crate) fn run_rsync_transfer_os(
     let io_start_counters = io_window.current_totals();
     let src_path_display = src_path.to_string_lossy();
     let dst_path_display = dst_path.to_string_lossy();
-    let device_window = DeviceIoWindow::from_transfer_paths(&src_path_display, &dst_path_display);
+    let device_window =
+        DeviceIoWindow::from_transfer_paths(devices, &src_path_display, &dst_path_display);
     let device_start_totals = device_window.current_totals();
     let mut last_device_totals = device_start_totals;
     let mut last_device_at = transfer_start;
@@ -417,16 +413,17 @@ pub(crate) fn run_rsync_transfer_os(
 }
 
 pub(crate) fn run_rsync_transfer_sources(
+    devices: &fsx::storage::Devices,
     src_paths: &[OsString],
     dst_path: &OsStr,
     planned_bytes: u64,
     use_sudo: bool,
-    remove_source_during: bool,
     delete_destination_extras: bool,
     collision_policy: RsyncCollisionPolicy,
 ) -> TransferOutcome {
     if src_paths.len() <= 1 {
         return run_rsync_transfer_os(
+            devices,
             src_paths
                 .first()
                 .map(OsString::as_os_str)
@@ -434,7 +431,6 @@ pub(crate) fn run_rsync_transfer_sources(
             dst_path,
             planned_bytes,
             use_sudo,
-            remove_source_during,
             delete_destination_extras,
             collision_policy,
         );
@@ -448,6 +444,7 @@ pub(crate) fn run_rsync_transfer_sources(
     };
     for (index, source) in src_paths.iter().enumerate() {
         let transfer = run_rsync_transfer_os(
+            devices,
             source.as_os_str(),
             dst_path,
             if index + 1 == src_paths.len() {
@@ -456,7 +453,6 @@ pub(crate) fn run_rsync_transfer_sources(
                 0
             },
             use_sudo,
-            remove_source_during,
             delete_destination_extras && index + 1 == src_paths.len(),
             collision_policy,
         );
@@ -490,14 +486,7 @@ mod tests {
     fn run_real_rsync(source: &Path, destination: &Path, policy: RsyncCollisionPolicy, sync: bool) {
         let mut source_arg = source.as_os_str().to_os_string();
         source_arg.push(std::path::MAIN_SEPARATOR_STR);
-        let cmd = rsync_command(
-            &source_arg,
-            destination.as_os_str(),
-            false,
-            false,
-            sync,
-            policy,
-        );
+        let cmd = rsync_command(&source_arg, destination.as_os_str(), false, sync, policy);
         let output = Command::new(&cmd[0])
             .args(&cmd[1..])
             .env("LC_ALL", "C")
@@ -622,45 +611,42 @@ mod tests {
     #[test]
     fn collision_policy_and_cleanup_flags_are_independent_with_or_without_privilege() {
         for use_sudo in [false, true] {
-            for remove_source in [false, true] {
-                for delete_extras in [false, true] {
-                    for policy in [
-                        RsyncCollisionPolicy::MetadataDiffers,
-                        RsyncCollisionPolicy::SourceAlways,
-                    ] {
-                        // Privileged commands are inspected as data only. This
-                        // test never launches sudo or changes user files.
-                        let cmd = rsync_command(
-                            OsStr::new("source"),
-                            OsStr::new("destination"),
-                            use_sudo,
-                            remove_source,
-                            delete_extras,
-                            policy,
-                        );
-                        let has = |option: &str| cmd.iter().any(|arg| arg == option);
-                        assert!(!has("--size-only"));
-                        assert!(!has("--update"));
-                        assert!(!has("--checksum"));
-                        assert_eq!(
-                            has("--ignore-times"),
-                            policy == RsyncCollisionPolicy::SourceAlways
-                        );
-                        assert_eq!(has("--delete"), delete_extras);
-                        assert_eq!(has("--remove-source-files"), remove_source);
-                        let executable_index = if use_sudo {
-                            assert_eq!(cmd[0], "sudo");
-                            assert_eq!(cmd[1], "--");
-                            2
-                        } else {
-                            0
-                        };
-                        assert_eq!(cmd[executable_index], "rsync");
-                        assert_eq!(
-                            &cmd[cmd.len() - 3..],
-                            ["--", "source", "destination"].map(OsString::from)
-                        );
-                    }
+            for delete_extras in [false, true] {
+                for policy in [
+                    RsyncCollisionPolicy::MetadataDiffers,
+                    RsyncCollisionPolicy::SourceAlways,
+                ] {
+                    // Privileged commands are inspected as data only. This
+                    // test never launches sudo or changes user files.
+                    let cmd = rsync_command(
+                        OsStr::new("source"),
+                        OsStr::new("destination"),
+                        use_sudo,
+                        delete_extras,
+                        policy,
+                    );
+                    let has = |option: &str| cmd.iter().any(|arg| arg == option);
+                    assert!(!has("--size-only"));
+                    assert!(!has("--update"));
+                    assert!(!has("--checksum"));
+                    assert_eq!(
+                        has("--ignore-times"),
+                        policy == RsyncCollisionPolicy::SourceAlways
+                    );
+                    assert_eq!(has("--delete"), delete_extras);
+                    assert!(!has("--remove-source-files"));
+                    let executable_index = if use_sudo {
+                        assert_eq!(cmd[0], "sudo");
+                        assert_eq!(cmd[1], "--");
+                        2
+                    } else {
+                        0
+                    };
+                    assert_eq!(cmd[executable_index], "rsync");
+                    assert_eq!(
+                        &cmd[cmd.len() - 3..],
+                        ["--", "source", "destination"].map(OsString::from)
+                    );
                 }
             }
         }
@@ -676,7 +662,6 @@ mod tests {
         let cmd = rsync_command(
             &source,
             &destination,
-            false,
             false,
             false,
             RsyncCollisionPolicy::MetadataDiffers,

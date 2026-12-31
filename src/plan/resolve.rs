@@ -10,21 +10,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-pub(crate) fn existing_probe_path(path: &Path) -> Option<PathBuf> {
-    let mut probe = if path.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        path.to_path_buf()
-    };
-    loop {
-        if fs::symlink_metadata(&probe).is_ok() {
-            return Some(probe);
-        }
-        if !probe.pop() {
-            return None;
-        }
-    }
-}
+use fsx::mount::existing_probe_path;
 
 pub(crate) fn destination_available_bytes(path: &Path) -> io::Result<(u64, PathBuf)> {
     let probe = existing_probe_path(path).ok_or_else(|| {
@@ -371,61 +357,6 @@ pub(crate) fn resolve_source_path(
     Ok((p, SrcObjKind::File))
 }
 
-pub(crate) fn resolve_destination_for_file(
-    value: &str,
-    mode: TransferMode,
-    replace_dest_symlink: bool,
-) -> Result<(PathBuf, DstObjKind), i32> {
-    if replace_dest_symlink {
-        let dst_real = PathBuf::from(expand_user(value));
-        if let Ok(md) = fs::symlink_metadata(&dst_real) {
-            if md.file_type().is_symlink() {
-                return Ok((dst_real, DstObjKind::File));
-            }
-            if md.is_dir() {
-                return Ok((dst_real, DstObjKind::Dir));
-            }
-            return Ok((dst_real, DstObjKind::File));
-        }
-        let parent = dst_real.parent().unwrap_or_else(|| Path::new("."));
-        if !parent.is_dir() {
-            log(
-                mode,
-                &format!(
-                    "Destination parent directory does not exist: {}",
-                    parent.display()
-                ),
-                LogLevel::Error,
-            );
-            return Err(1);
-        }
-        return Ok((dst_real, DstObjKind::File));
-    }
-    let dst_real = to_real_path(value);
-    if fs::symlink_metadata(&dst_real).is_ok() {
-        if fs::metadata(&dst_real)
-            .map(|md| md.is_dir())
-            .unwrap_or(false)
-        {
-            return Ok((dst_real, DstObjKind::Dir));
-        }
-        return Ok((dst_real, DstObjKind::File));
-    }
-    let parent = dst_real.parent().unwrap_or_else(|| Path::new("."));
-    if !parent.is_dir() {
-        log(
-            mode,
-            &format!(
-                "Destination parent directory does not exist: {}",
-                parent.display()
-            ),
-            LogLevel::Error,
-        );
-        return Err(1);
-    }
-    Ok((dst_real, DstObjKind::File))
-}
-
 pub(crate) fn resolve_destination_for_file_path(
     value: &Path,
     mode: TransferMode,
@@ -509,41 +440,6 @@ pub(crate) fn create_destination_parents_path(
         );
         1
     })
-}
-
-pub(crate) fn resolve_destination_for_dir(
-    value: &str,
-    mode: TransferMode,
-    allow_existing_file: bool,
-) -> Result<(PathBuf, DstObjKind), i32> {
-    let p = to_real_path(value);
-    if fs::symlink_metadata(&p).is_ok() {
-        if !fs::metadata(&p).map(|md| md.is_dir()).unwrap_or(false) {
-            if allow_existing_file {
-                return Ok((p, DstObjKind::FileExistingForDir));
-            }
-            log(
-                mode,
-                &format!("Destination path must be a directory (or a new directory path): {value}"),
-                LogLevel::Error,
-            );
-            return Err(1);
-        }
-        return Ok((p, DstObjKind::DirExisting));
-    }
-    let parent = p.parent().unwrap_or_else(|| Path::new("."));
-    if !parent.is_dir() {
-        log(
-            mode,
-            &format!(
-                "Destination parent directory does not exist: {}",
-                parent.display()
-            ),
-            LogLevel::Error,
-        );
-        return Err(1);
-    }
-    Ok((p, DstObjKind::DirNew))
 }
 
 pub(crate) fn resolve_destination_for_dir_path(

@@ -1,12 +1,10 @@
 //! Destination backup naming and backup-copy operations.
 
-use super::command::run_command_capture;
-use super::copy_engine::copy_path_recursive;
+use super::command::run_command_capture_os;
+use super::copy_engine::stage_backup_tree;
 use crate::domain::{LogLevel, TransferMode};
 use crate::output::log;
-use std::ffi::CString;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -69,16 +67,22 @@ mod libc_time {
     }
 }
 
-pub(crate) fn backup_base_path(path: &Path) -> Option<PathBuf> {
+// Like Path::with_added_extension, without requiring Rust 1.91 on Termux.
+fn append_extension(path: &Path, extension: String) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".");
+    name.push(extension);
+    PathBuf::from(name)
+}
+
+fn backup_base_path(path: &Path) -> Option<PathBuf> {
     let src = if path == Path::new("/") {
         return None;
     } else {
         path
     };
-    let parent = src.parent().unwrap_or_else(|| Path::new("."));
-    let name = src.file_name()?.to_string_lossy().to_string();
-    let now = chrono_like_stamp();
-    Some(parent.join(format!("{name}.{now}")))
+    src.file_name()?;
+    Some(append_extension(src, chrono_like_stamp()))
 }
 
 pub(crate) fn chrono_like_stamp() -> String {
@@ -102,7 +106,7 @@ pub(crate) fn next_backup_candidate_from_base(base: &Path) -> Option<PathBuf> {
         let candidate = if idx == 0 {
             base.to_path_buf()
         } else {
-            PathBuf::from(format!("{}.{}", base.display(), idx))
+            append_extension(base, idx.to_string())
         };
         if fs::symlink_metadata(&candidate).is_err() {
             return Some(candidate);
@@ -131,33 +135,19 @@ pub(crate) fn backup_path_with_base(
         let candidate = if idx == 0 {
             base.to_path_buf()
         } else {
-            PathBuf::from(format!("{}.{}", base.display(), idx))
+            append_extension(base, idx.to_string())
         };
-        if fs::symlink_metadata(&candidate).is_ok() {
-            continue;
-        }
-
-        let ok = if use_sudo {
-            let cmd = vec![
-                "mv".to_string(),
-                "-n".to_string(),
-                "--".to_string(),
-                path.display().to_string(),
-                candidate.display().to_string(),
-            ];
-            run_command_capture(&cmd, true)
-                .map(|o| {
-                    o.code == 0
-                        && fs::symlink_metadata(path).is_err()
-                        && fs::symlink_metadata(&candidate).is_ok()
-                })
-                .unwrap_or(false)
-        } else {
-            rename_noreplace(path, &candidate).is_ok()
-        };
-
-        if ok {
-            return Some(candidate);
+        match move_path_for_replace(path, &candidate, use_sudo) {
+            Ok(()) => return Some(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                log(
+                    mode,
+                    &format!("Cannot create backup '{}': {error}", candidate.display()),
+                    LogLevel::Error,
+                );
+                return None;
+            }
         }
     }
 
@@ -172,52 +162,40 @@ pub(crate) fn backup_path_with_base(
     None
 }
 
-fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        let source_path = source.to_path_buf();
-        let destination_path = destination.to_path_buf();
-        let source = CString::new(source.as_os_str().as_bytes())
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
-        let destination = CString::new(destination.as_os_str().as_bytes())
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
-        let rc = unsafe {
-            nix::libc::renameat2(
-                nix::libc::AT_FDCWD,
-                source.as_ptr(),
-                nix::libc::AT_FDCWD,
-                destination.as_ptr(),
-                1,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            let err = std::io::Error::last_os_error();
-            if matches!(
-                err.raw_os_error(),
-                Some(nix::libc::EINVAL | nix::libc::ENOSYS | nix::libc::EOPNOTSUPP)
-            ) {
-                if fs::symlink_metadata(&destination_path).is_ok() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
-                        "backup destination already exists",
-                    ));
-                }
-                return fs::rename(source_path, destination_path);
-            }
-            Err(err)
-        }
+/// Same-parent publication and rollback must never replace an unexpected
+/// arrival or silently nest inside a directory that appeared meanwhile.
+pub(crate) fn move_path_for_replace(
+    source: &Path,
+    destination: &Path,
+    use_sudo: bool,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    if !use_sudo {
+        return super::rename::no_replace(source, destination);
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        if fs::symlink_metadata(destination).is_ok() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "backup destination already exists",
-            ));
+    if destination.symlink_metadata().is_ok() {
+        return Err(ErrorKind::AlreadyExists.into());
+    }
+    let cmd = [
+        std::ffi::OsString::from("mv"),
+        "-T".into(),
+        "-n".into(),
+        "--".into(),
+        source.as_os_str().to_owned(),
+        destination.as_os_str().to_owned(),
+    ];
+    let output = run_command_capture_os(&cmd, true)?;
+    if output.code != 0 {
+        return Err(Error::other("privileged move failed"));
+    }
+    // mv -n also exits zero for a skipped conflict. Permission errors
+    // inspecting the old name are not evidence it went away.
+    match source.symlink_metadata() {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            destination.symlink_metadata().map(|_| ())
         }
-        fs::rename(source, destination)
+        Err(error) => Err(error),
+        Ok(_) => Err(ErrorKind::AlreadyExists.into()),
     }
 }
 
@@ -248,32 +226,19 @@ pub(crate) fn copy_path_to_backup(
     let staged = staging_dir.path().join("payload");
     let ok = if use_sudo {
         let cmd = vec![
-            "cp".to_string(),
-            "-a".to_string(),
-            "--".to_string(),
-            path.display().to_string(),
-            staged.display().to_string(),
+            std::ffi::OsString::from("cp"),
+            std::ffi::OsString::from("-a"),
+            std::ffi::OsString::from("--"),
+            path.as_os_str().to_owned(),
+            staged.as_os_str().to_owned(),
         ];
-        let copied = run_command_capture(&cmd, true)
+        let copied = run_command_capture_os(&cmd, true)
             .map(|o| o.code == 0)
             .unwrap_or(false);
-        if copied {
-            let mv = vec![
-                "mv".to_string(),
-                "--no-clobber".to_string(),
-                "--".to_string(),
-                staged.display().to_string(),
-                backup_path.display().to_string(),
-            ];
-            run_command_capture(&mv, true)
-                .map(|o| o.code == 0 && fs::symlink_metadata(backup_path).is_ok())
-                .unwrap_or(false)
-        } else {
-            false
-        }
+        copied && move_path_for_replace(&staged, backup_path, true).is_ok()
     } else {
-        copy_path_recursive(path, &staged)
-            .and_then(|_| rename_noreplace(&staged, backup_path))
+        stage_backup_tree(path, &staged)
+            .and_then(|_| move_path_for_replace(&staged, backup_path, false))
             .is_ok()
     };
 

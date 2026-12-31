@@ -19,8 +19,10 @@ symlinks at the container path are rejected.
 Cargo fetches [fsx-core](https://github.com/Terrydaktal/fsx-core) at the
 revision pinned in `Cargo.toml` and `Cargo.lock` with the `terminal`,
 `scan` and `delete` features. No sibling checkout is required.
-Local cleanup requires Linux `openat2`. Copy does not link SQLite, contact
-a search daemon, or read a search index.
+Descriptor-relative cleanup beneath a pinned directory requires Linux `openat2`.
+Opening a physical publication parent on Android uses component-wise, no-follow
+handles; intermediate directories need search permission only. Copy does not
+link SQLite, contact a search daemon, or read a search index.
 
 Local sync rechecks manifest entries relative to pinned directories, processes
 independent files in storage-aware batches, and removes directories child-first
@@ -52,7 +54,7 @@ copy/
 └── tests/
     ├── verify.sh, coverage.sh       # local release/diagnostic gate and coverage
     ├── test_standalone.py           # binary version, ELF metadata and Git identity
-    ├── output_contract/             # 31 black-box preview cases, generator, oracle, golden
+    ├── output_contract/             # black-box preview cases, generator, oracle, golden
     ├── test_cli_matrix.py, test_copy_cli.py
     ├── test_copy_journal.py, test_copy_faults.py
     └── test_remote_ssh.py, test_copy_linux_faults.sh
@@ -92,7 +94,7 @@ recorded by operation journals), not the revision of the shared library:
   - Copy files whose type, size, or modification time differs, then delete destination-only entries after the transfer has flushed.
   - Remote and `--sudo` sync operations retain the rsync backend.
 - `--verify`
-  - Hash copied regular files with SHA-256 after publication and compare source and destination bytes.
+  - Compare SHA-256 digests before publishing staged files and hardlinks. An explicitly followed destination symlink uses an in-place write, so verification happens after that write.
   - Local Rust backend only. Verification is opt-in because it performs a second read pass over each regular file.
 - `--replace-dest-symlink`
   - Replace the destination link itself; without it, a destination symlink is followed for regular-file copies.
@@ -133,11 +135,12 @@ checks for Copy/Sync, and `--ignore-times` for Move. It does not implicitly enab
 local transfers, and supported remote copies/syncs. Remote moves remain refused.
 Explicit `--collision` overrides remain limited to non-sync Rust transfers.
 
-These are metadata checks, not a guarantee of byte identity. Timestamp precision
-is still backend-dependent: Rust compares fractional timestamps when both sides
-retain them and tolerates coarse whole-second timestamps; rsync retains its normal
-whole-second quick check. No new checksum pass or timestamp-granularity override
-is enabled by this policy fix.
+Exact size/mtime matches are metadata checks, not a guarantee of byte identity.
+When only one timestamp has a fractional part but both are in the same second
+and the file sizes match, the Rust backend compares bytes before treating the
+difference as timestamp rounding. A read error never proves equality.
+Explicit newer/older policies use the original timestamps. Remote rsync
+retains its whole-second quick check.
 
 Focused requirements (owner: Copy transfer backends):
 
@@ -155,14 +158,16 @@ runs the remote CLI tests against production and diagnostic artifacts.
 
 ## Backend Selection
 
-- Preview is always done in Rust using `jwalk` traversal + `rayon` parallel comparison.
+- Preview uses the same fsx metadata walker for source and destination. Small comparisons stay serial, while larger plans merge worker-local results.
 - Local, non-elevated copy, move, and sync operations use the Rust backend.
 - The Rust backend tunes worker count, buffering, and writeback pacing for NVMe, HDD, and other media.
 - Local directory scans use the shared fsx storage detector and walk rotational disks serially, including Btrfs on LUKS. Transfer concurrency is tuned separately.
 - Remote endpoints and `--sudo` force the rsync backend.
 - Local operands stay as raw OS paths through argument parsing and resolution, so non-UTF-8
   filenames are preserved. Remote endpoint syntax remains UTF-8 text by definition.
-- Rust regular-file and symlink replacements are staged and published atomically; interrupted copies leave only disposable `.copy-rs-partial-*` files.
+- The Rust backend stages regular-file and symlink replacements. A followed destination symlink is a distinct in-place write, never a hardlink anchor. Other planned names for the same regular source inode share a single payload.
+- Local pre-merge backups use an iterative physical walk of the old destination. The backup keeps hardlinks within its own tree and restores directory modes and timestamps after creating the children.
+- If a destination arrives during directory replacement, Copy will not overwrite it to restore the original. Check the reported `.copy-rs-rollback-*` path before retrying. Interrupted transfers can also leave `.copy-rs-partial-*` files.
 - Final regular-file creation and atomic publication use descriptor-relative, no-follow parent opens on Linux. A symlinked ancestor is rejected rather than allowing a path race to redirect the transfer; an existing final destination symlink keeps the documented follow-or-replace policy.
 - Every local and remote operation, including multi-source batches, has a durable, private journal under `$XDG_STATE_HOME/copy-rs` (or `$HOME/.local/state/copy-rs`). Known failures remain available for inspection without repeated warnings. New journals hold an operation lock so concurrent commands do not label a running transfer interrupted; genuinely interrupted operations receive one concise notice per unresolved transition. See **Operation history and acknowledgement** below.
 - The Rust backend handles `SIGINT` and `SIGTERM` at copy-buffer checkpoints, returns a non-zero interrupted status, and skips move cleanup when the transfer was interrupted. Rsync-backed modes also terminate and reap their child process when the wrapper receives either signal.
@@ -170,7 +175,7 @@ runs the remote CLI tests against production and diagnostic artifacts.
 - Incomplete source or destination scans fail closed before sync deletion or move cleanup.
 - Local move cleanup validates source identity and destination content before deletion, then flushes the source filesystem separately.
 - ETA forecasting uses the planned operation order, actual out-of-order completion markers, per-file-size-bin fixed/byte cost models, capacity-regime detection, and a stage-aware writeback forecast.
-- ETA P10/P50/P90 values come from sampled model forecasts rather than fixed display offsets. Completed forecasts are persisted as numeric, path-free priors keyed by the source/destination device pair and media class under `$XDG_STATE_HOME/copy-rs/eta-priors.v2` (or `$HOME/.local/state/copy-rs/eta-priors.v2`). Set `COPY_RS_DISABLE_ETA_PRIORS=1` to disable loading and saving them.
+- ETA P10/P50/P90 values come from sampled model forecasts rather than fixed display offsets. Completed forecasts are atomically updated under a private lock as bounded numeric, path-free priors keyed by the source/destination device pair and media class under `$XDG_STATE_HOME/copy-rs/eta-priors.v2` (or `$HOME/.local/state/copy-rs/eta-priors.v2`). Set `COPY_RS_DISABLE_ETA_PRIORS=1` to disable loading and saving them.
 
 ## Operation history and acknowledgement
 
@@ -257,7 +262,9 @@ COPY_RS_COPY_BIN="$PWD/target/release/copy-rs" \
 - Remote moves are refused: remote durability and post-transfer source cleanup cannot be verified safely by the local process.
 - Mode line and preview output remain compatible with the previous CLI behavior.
 
-Copy consumes the shared `fsx` crate for metadata snapshots used by generic tree counts. Transfer
+Copy uses `fsx` for metadata, storage hints, directory traversal, counts, private locks
+and descriptor-relative cleanup. Local transfers use the manifest for directory creation,
+timestamps and authorized cleanup; those steps do not rediscover the tree. Transfer
 manifests, collision policy, hard-link recreation, sparse/reflink copying, remote execution, and
 progress/ETA behavior remain Copy-specific because they are transfer decisions rather than
 filesystem facts.

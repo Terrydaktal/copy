@@ -3,17 +3,28 @@
 //! The engine handles data movement and metadata preservation only; planning,
 //! collision decisions, progress policy, and cleanup remain in their modules.
 
+mod backup;
+pub(crate) use backup::stage_backup_tree;
+mod verify;
+pub(crate) use verify::*;
+mod data;
+pub(crate) use data::*;
+mod publication;
+pub(crate) use publication::*;
+#[cfg(test)]
+mod tests;
+
 use crate::domain::{ManifestDirTimeEntry, MediaKind};
 use crate::plan::map_dir_dest_relative_path;
 use crate::runtime::copy_chunk_bytes_for_file;
-use filetime::{set_file_times, FileTime};
+use filetime::FileTime;
 use sha2::{Digest, Sha256};
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Once;
@@ -80,102 +91,18 @@ pub(crate) fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::Relaxed)
 }
 
-/// Compare the logical bytes of two regular files after a transfer.
-///
-/// This deliberately hashes both paths after publication rather than trusting
-/// the copy primitive: reflinks, copy_file_range, sparse writes, and resumed
-/// destinations all receive the same verification.
-#[derive(Default)]
-pub(crate) struct VerificationBuffers {
-    source: Vec<u8>,
-    destination: Vec<u8>,
-}
-
-#[cfg(test)]
-pub(crate) fn verify_regular_file_pair(source: &Path, destination: &Path) -> io::Result<()> {
-    verify_regular_file_pair_with_buffers(source, destination, &mut VerificationBuffers::default())
-}
-
-pub(crate) fn verify_regular_file_pair_with_buffers(
-    source: &Path,
-    destination: &Path,
-    buffers: &mut VerificationBuffers,
-) -> io::Result<()> {
-    let source_meta = fs::metadata(source)?;
-    let destination_meta = fs::metadata(destination)?;
-    if !source_meta.is_file() || !destination_meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "verification requires regular files",
-        ));
-    }
-    if source_meta.len() != destination_meta.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "verification failed: size differs ({} != {})",
-                source_meta.len(),
-                destination_meta.len()
-            ),
-        ));
-    }
-
-    let mut source_file = open_source_noatime(source)?;
-    let mut destination_file = File::open(destination)?;
-    let chunk = source_meta.len().clamp(1, 1024 * 1024) as usize;
-    verify_streams(&mut source_file, &mut destination_file, buffers, chunk)
-}
-
-fn verify_streams(
-    source_file: &mut impl Read,
-    destination_file: &mut impl Read,
-    buffers: &mut VerificationBuffers,
-    chunk: usize,
-) -> io::Result<()> {
-    let mut source_hash = Sha256::new();
-    let mut destination_hash = Sha256::new();
-    // Heap scratch belongs to the worker and grows only when needed. Read each
-    // descriptor freshly, retaining independent SHA-256 verification.
-    let source_buf = transfer_buffer(&mut buffers.source, chunk);
-    let destination_buf = transfer_buffer(&mut buffers.destination, chunk);
-    loop {
-        if interrupted() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "verification cancelled",
-            ));
-        }
-        let source_read = super::content::fill_chunk(source_file, source_buf)?;
-        let destination_read = super::content::fill_chunk(destination_file, destination_buf)?;
-        if source_read != destination_read {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "verification failed: files ended at different offsets",
-            ));
-        }
-        if source_read == 0 {
-            break;
-        }
-        source_hash.update(&source_buf[..source_read]);
-        destination_hash.update(&destination_buf[..destination_read]);
-    }
-    if source_hash.finalize() != destination_hash.finalize() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "verification failed: SHA-256 digest differs",
-        ));
-    }
-    Ok(())
-}
-
 fn cancellation() -> Option<&'static AtomicBool> {
     Some(&INTERRUPTED)
 }
 
 pub(crate) fn open_source_noatime(path: &Path) -> io::Result<File> {
+    open_source_with_flags(path, nix::libc::O_NONBLOCK | nix::libc::O_NOFOLLOW)
+}
+
+pub(super) fn open_source_with_flags(path: &Path, flags: i32) -> io::Result<File> {
     match OpenOptions::new()
         .read(true)
-        .custom_flags(nix::libc::O_NOATIME)
+        .custom_flags(nix::libc::O_NOATIME | flags)
         .open(path)
     {
         Ok(file) => Ok(file),
@@ -192,7 +119,7 @@ pub(crate) fn open_source_noatime(path: &Path) -> io::Result<File> {
                     )
             ) =>
         {
-            File::open(path)
+            OpenOptions::new().read(true).custom_flags(flags).open(path)
         }
         Err(err) => Err(err),
     }
@@ -252,144 +179,7 @@ pub(crate) fn ensure_no_symlink_ancestors(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn open_directory_nofollow(path: &Path) -> io::Result<File> {
-    // Directory capabilities need search permission, not permission to list
-    // contents. Android app sandboxes can traverse `/` into their private data
-    // directory but cannot open `/` for reading, so use O_PATH throughout.
-    let start = if path.is_absolute() {
-        Path::new("/")
-    } else {
-        Path::new(".")
-    };
-    let start = CString::new(start.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid directory path"))?;
-    let start_fd = unsafe {
-        nix::libc::open(
-            start.as_ptr(),
-            nix::libc::O_PATH
-                | nix::libc::O_DIRECTORY
-                | nix::libc::O_NOFOLLOW
-                | nix::libc::O_CLOEXEC,
-        )
-    };
-    if start_fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut current = unsafe { File::from_raw_fd(start_fd) };
-    for component in path.components() {
-        let name = match component {
-            std::path::Component::Normal(name) => name,
-            std::path::Component::RootDir | std::path::Component::CurDir => continue,
-            std::path::Component::ParentDir => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "parent traversal is not allowed for transfer paths",
-                ));
-            }
-            std::path::Component::Prefix(_) => continue,
-        };
-        let name = CString::new(name.as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid directory name"))?;
-        let fd = unsafe {
-            nix::libc::openat(
-                current.as_raw_fd(),
-                name.as_ptr(),
-                nix::libc::O_PATH
-                    | nix::libc::O_DIRECTORY
-                    | nix::libc::O_NOFOLLOW
-                    | nix::libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        current = unsafe { File::from_raw_fd(fd) };
-    }
-    Ok(current)
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn open_destination_for_update(destination: &Path) -> io::Result<File> {
-    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
-    let follow_final_symlink = fs::symlink_metadata(destination)
-        .map(|metadata| metadata.file_type().is_symlink())
-        .unwrap_or(false);
-    let parent_fd = open_directory_nofollow(parent)?;
-    let name = CString::new(
-        destination
-            .file_name()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "destination has no name"))?
-            .as_bytes(),
-    )
-    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid destination name"))?;
-    let mut flags =
-        nix::libc::O_WRONLY | nix::libc::O_CREAT | nix::libc::O_TRUNC | nix::libc::O_CLOEXEC;
-    if !follow_final_symlink {
-        flags |= nix::libc::O_NOFOLLOW;
-    }
-    let fd = unsafe { nix::libc::openat(parent_fd.as_raw_fd(), name.as_ptr(), flags, 0o600) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { File::from_raw_fd(fd) })
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn open_destination_for_update(destination: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(destination)
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn persist_temp_path(mut staged: TempPath, destination: &Path) -> io::Result<()> {
-    run_test_hook("before-publication", destination);
-    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
-    let temp_name = staged
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "staged file has no name"))?;
-    let destination_name = destination
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "destination has no name"))?;
-    let temp_bytes = CString::new(temp_name.as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid staged name"))?;
-    let destination_bytes = CString::new(destination_name.as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid destination name"))?;
-    let directory = open_directory_nofollow(parent)?;
-    let directory_fd = directory.as_raw_fd();
-    let result = unsafe {
-        nix::libc::renameat(
-            directory_fd,
-            temp_bytes.as_ptr(),
-            directory_fd,
-            destination_bytes.as_ptr(),
-        )
-    };
-    let error = if result == 0 {
-        None
-    } else {
-        Some(io::Error::last_os_error())
-    };
-    if let Some(error) = error {
-        return Err(error);
-    }
-    // renameat consumed the name, not the heap allocation owned by TempPath.
-    // Drop that allocation without unlinking a newly reused staging name.
-    staged.disable_cleanup(true);
-    run_test_hook("after-publication", destination);
-    Ok(())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn persist_temp_path(staged: TempPath, destination: &Path) -> io::Result<()> {
-    run_test_hook("before-publication", destination);
-    staged.persist(destination).map_err(|error| error.error)?;
-    run_test_hook("after-publication", destination);
-    Ok(())
-}
+use fsx::delete::Directory as PhysicalDirectory;
 
 pub(crate) fn apply_file_metadata_fd(file: &File, meta: &fs::Metadata) -> io::Result<()> {
     let mode = meta.mode() & 0o7777;
@@ -410,239 +200,6 @@ pub(crate) fn apply_file_metadata_fd(file: &File, meta: &fs::Metadata) -> io::Re
         return Err(io::Error::last_os_error());
     }
     Ok(())
-}
-
-pub(crate) fn try_reflink(src: &File, dst: &File) -> bool {
-    const FICLONE: nix::libc::c_ulong = 0x4004_9409;
-    #[cfg(target_os = "android")]
-    let request = FICLONE as nix::libc::c_int;
-    #[cfg(not(target_os = "android"))]
-    let request = FICLONE;
-    unsafe { nix::libc::ioctl(dst.as_raw_fd(), request, src.as_raw_fd()) == 0 }
-}
-
-pub(crate) fn advise_sequential(file: &File) {
-    unsafe {
-        let _ = nix::libc::posix_fadvise(file.as_raw_fd(), 0, 0, nix::libc::POSIX_FADV_SEQUENTIAL);
-    }
-}
-
-pub(crate) fn advise_drop_cache(file: &File) {
-    unsafe {
-        let _ = nix::libc::posix_fadvise(file.as_raw_fd(), 0, 0, nix::libc::POSIX_FADV_DONTNEED);
-    }
-}
-
-pub(crate) fn pace_hdd_writeback(file: &File, total: u64, next_pace_at: &mut u64) {
-    const STEP: u64 = 32 * 1024 * 1024;
-    const WINDOW: u64 = 96 * 1024 * 1024;
-    if total < *next_pace_at {
-        return;
-    }
-    let start = total.saturating_sub(WINDOW);
-    const WAIT_BEFORE: u32 = 1;
-    const WRITE: u32 = 2;
-    unsafe {
-        #[cfg(target_os = "android")]
-        {
-            let _ = nix::libc::syscall(
-                nix::libc::SYS_sync_file_range,
-                file.as_raw_fd(),
-                start as nix::libc::off_t,
-                STEP as nix::libc::off_t,
-                WAIT_BEFORE | WRITE,
-            );
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            let _ = nix::libc::sync_file_range(
-                file.as_raw_fd(),
-                start as nix::libc::off64_t,
-                STEP as nix::libc::off64_t,
-                WAIT_BEFORE | WRITE,
-            );
-        }
-    }
-    *next_pace_at = total.saturating_add(STEP);
-}
-
-pub(crate) fn copy_sparse_extents<F>(
-    src: &mut File,
-    dst: &mut File,
-    size: u64,
-    buf: &mut [u8],
-    media: MediaKind,
-    cancelled: Option<&AtomicBool>,
-    on_bytes: &mut F,
-) -> io::Result<Option<u64>>
-where
-    F: FnMut(u64),
-{
-    if size == 0 {
-        dst.set_len(0)?;
-        return Ok(Some(0));
-    }
-    let first_data = unsafe { nix::libc::lseek(src.as_raw_fd(), 0, nix::libc::SEEK_DATA) };
-    if first_data < 0 {
-        return match io::Error::last_os_error().raw_os_error() {
-            Some(nix::libc::ENXIO) => {
-                dst.set_len(size)?;
-                Ok(Some(size))
-            }
-            Some(nix::libc::EINVAL | nix::libc::ENOTSUP) => Ok(None),
-            _ => Err(io::Error::last_os_error()),
-        };
-    }
-
-    dst.set_len(size)?;
-    let mut data = first_data as u64;
-    let mut logical_done = data;
-    if data > 0 {
-        on_bytes(data);
-    }
-    let mut next_pace_at = 32 * 1024 * 1024;
-    while data < size {
-        let hole = unsafe {
-            nix::libc::lseek(
-                src.as_raw_fd(),
-                data as nix::libc::off_t,
-                nix::libc::SEEK_HOLE,
-            )
-        };
-        if hole < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let hole = (hole as u64).min(size);
-        src.seek(SeekFrom::Start(data))?;
-        dst.seek(SeekFrom::Start(data))?;
-        let mut remaining = hole.saturating_sub(data);
-        while remaining > 0 {
-            if cancelled
-                .map(|cancelled| cancelled.load(Ordering::Relaxed))
-                .unwrap_or(false)
-            {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "copy cancelled"));
-            }
-            let want = remaining.min(buf.len() as u64) as usize;
-            let n = src.read(&mut buf[..want])?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "sparse extent ended early",
-                ));
-            }
-            dst.write_all(&buf[..n])?;
-            let n = n as u64;
-            remaining -= n;
-            logical_done = logical_done.saturating_add(n);
-            on_bytes(n);
-            if media == MediaKind::Hdd {
-                pace_hdd_writeback(dst, logical_done, &mut next_pace_at);
-            }
-        }
-        if hole >= size {
-            break;
-        }
-        let next_data = unsafe {
-            nix::libc::lseek(
-                src.as_raw_fd(),
-                hole as nix::libc::off_t,
-                nix::libc::SEEK_DATA,
-            )
-        };
-        if next_data < 0 {
-            if io::Error::last_os_error().raw_os_error() == Some(nix::libc::ENXIO) {
-                let tail = size.saturating_sub(hole);
-                on_bytes(tail);
-                logical_done = logical_done.saturating_add(tail);
-                break;
-            }
-            return Err(io::Error::last_os_error());
-        }
-        let next_data = next_data as u64;
-        let hole_bytes = next_data.saturating_sub(hole);
-        on_bytes(hole_bytes);
-        logical_done = logical_done.saturating_add(hole_bytes);
-        data = next_data;
-    }
-    Ok(Some(logical_done.min(size)))
-}
-
-pub(crate) fn copy_file_range_all<F>(
-    src: &File,
-    dst: &File,
-    size: u64,
-    cancelled: Option<&AtomicBool>,
-    on_bytes: &mut F,
-) -> io::Result<Option<u64>>
-where
-    F: FnMut(u64),
-{
-    let mut total = 0u64;
-    while total < size {
-        if cancelled
-            .map(|cancelled| cancelled.load(Ordering::Relaxed))
-            .unwrap_or(false)
-        {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "copy cancelled"));
-        }
-        let count = (size - total).min(16 * 1024 * 1024) as usize;
-        let copied = unsafe {
-            #[cfg(target_os = "android")]
-            {
-                nix::libc::syscall(
-                    nix::libc::SYS_copy_file_range,
-                    src.as_raw_fd(),
-                    std::ptr::null_mut::<nix::libc::off_t>(),
-                    dst.as_raw_fd(),
-                    std::ptr::null_mut::<nix::libc::off_t>(),
-                    count,
-                    0,
-                )
-            }
-            #[cfg(not(target_os = "android"))]
-            {
-                nix::libc::copy_file_range(
-                    src.as_raw_fd(),
-                    std::ptr::null_mut(),
-                    dst.as_raw_fd(),
-                    std::ptr::null_mut(),
-                    count,
-                    0,
-                )
-            }
-        };
-        if copied < 0 {
-            let err = io::Error::last_os_error();
-            if total == 0 && copy_file_range_should_fallback(err.raw_os_error()) {
-                return Ok(None);
-            }
-            return Err(err);
-        }
-        if copied == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "copy_file_range ended before the planned file size",
-            ));
-        }
-        let copied = copied as u64;
-        total += copied;
-        on_bytes(copied);
-    }
-    Ok(Some(total))
-}
-
-fn copy_file_range_should_fallback(errno: Option<i32>) -> bool {
-    copy_file_range_should_fallback_for_platform(errno, cfg!(target_os = "android"))
-}
-
-fn copy_file_range_should_fallback_for_platform(errno: Option<i32>, is_android: bool) -> bool {
-    // Android's seccomp/FUSE path can reject copy_file_range even though both
-    // descriptors opened successfully, while ordinary buffered I/O remains valid.
-    matches!(
-        errno,
-        Some(nix::libc::EXDEV | nix::libc::EINVAL | nix::libc::ENOSYS | nix::libc::EOPNOTSUPP)
-    ) || (is_android && matches!(errno, Some(nix::libc::EACCES | nix::libc::EPERM)))
 }
 
 pub(crate) fn copy_file_preserve_with_progress_buffer<F>(
@@ -666,18 +223,32 @@ where
     )
 }
 
+/// Identity of the inode we created, not a lookup of its name after publication.
+pub(crate) type PublishedId = (u64, u64);
+
 pub(crate) fn copy_file_preserve_atomic_with_progress_buffer<F>(
     src: &Path,
     dst: &Path,
     media: MediaKind,
     buffer: &mut Vec<u8>,
+    follow_link: bool,
+    verification: Option<&mut VerificationBuffers>,
     on_bytes: F,
-) -> io::Result<u64>
+) -> io::Result<Option<PublishedId>>
 where
     F: FnMut(u64),
 {
+    if follow_link {
+        copy_file_preserve_with_progress_buffer(src, dst, media, buffer, on_bytes)?;
+        if let Some(buffers) = verification {
+            verify_regular_file_pair_with_buffers(src, dst, buffers)?;
+        }
+        return Ok(None);
+    }
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
-    let (staged_file, staged) = create_staged_file(parent)?;
+    let prior = destination_state(dst)?;
+    let (staged_file, mut staged) = create_staged_file(parent)?;
+    let expected = staged_file.metadata()?;
     let copied = copy_file_preserve_with_progress_buffer_inner(
         src,
         staged.as_ref(),
@@ -686,17 +257,15 @@ where
         Some(staged_file),
         cancellation(),
         on_bytes,
-    )?;
-
-    let rollback = move_directory_to_rollback(dst)?;
-    if let Err(error) = persist_temp_path(staged, dst) {
-        restore_rollback_path(rollback.as_deref(), dst);
-        return Err(error);
+    );
+    run_test_hook("before-publication", dst);
+    check_staged_name(&mut staged, &expected)?;
+    copied?;
+    if let Some(buffers) = verification {
+        verify_regular_file_pair_with_buffers(src, staged.as_ref(), buffers)?;
     }
-    if let Some(rollback) = rollback {
-        remove_path_local_if_exists(&rollback)?;
-    }
-    Ok(copied)
+    publish_staged(staged, dst, prior)?;
+    Ok(Some((expected.dev(), expected.ino())))
 }
 
 /// Keep the exclusive creation descriptor through the data and metadata writes.
@@ -709,11 +278,11 @@ fn create_staged_file(parent: &Path) -> io::Result<(File, TempPath)> {
     {
         use nix::fcntl::{openat, OFlag};
         use nix::sys::stat::Mode;
-        let directory = match open_directory_nofollow(parent) {
+        let directory = match PhysicalDirectory::open_handle(parent) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 ensure_no_symlink_ancestors(parent)?;
                 fs::create_dir_all(parent)?;
-                open_directory_nofollow(parent)?
+                PhysicalDirectory::open_handle(parent)?
             }
             result => result?,
         };
@@ -769,9 +338,27 @@ where
         }
     }
     let mut in_file = open_source_noatime(src)?;
+    let opened = in_file.metadata()?;
+    if !opened.is_file() || !super::rename::unchanged(&meta, &opened) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "source changed while opening",
+        ));
+    }
     let mut out_file = match staged_file {
         Some(file) => file,
-        None => open_destination_for_update(dst)?,
+        None => {
+            let file = open_destination_for_update(dst)?;
+            let target = file.metadata()?;
+            if !target.is_file() || (target.dev(), target.ino()) == (opened.dev(), opened.ino()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "destination is not a distinct regular file",
+                ));
+            }
+            file.set_len(0)?;
+            file
+        }
     };
     mark_test_transfer_started(dst);
     advise_sequential(&in_file);
@@ -830,63 +417,16 @@ where
     };
 
     out_file.flush()?;
+    let after = in_file.metadata()?;
+    if total != opened.len() || !super::rename::unchanged(&opened, &after) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "source changed during transfer",
+        ));
+    }
     apply_file_metadata_fd(&out_file, &meta)?;
+    out_file.sync_all()?;
     advise_drop_cache(&in_file);
-    Ok(total)
-}
-
-fn preallocate_keep_size(file: &File, size: u64) {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    if let Ok(size) = nix::libc::off_t::try_from(size) {
-        // Best effort, as before. Unsupported mounts use ordinary writes;
-        // ENOSPC, short writes and read errors still propagate from actual I/O.
-        unsafe {
-            nix::libc::fallocate(file.as_raw_fd(), nix::libc::FALLOC_FL_KEEP_SIZE, 0, size);
-        }
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let _ = (file, size);
-}
-
-fn transfer_buffer(buffer: &mut Vec<u8>, desired: usize) -> &mut [u8] {
-    if buffer.len() < desired {
-        buffer.resize(desired, 0);
-    }
-    &mut buffer[..desired]
-}
-
-pub(crate) fn copy_buffered<F>(
-    src: &mut File,
-    dst: &mut File,
-    buf: &mut [u8],
-    media: MediaKind,
-    cancelled: Option<&AtomicBool>,
-    on_bytes: &mut F,
-) -> io::Result<u64>
-where
-    F: FnMut(u64),
-{
-    let mut total = 0u64;
-    let mut next_pace_at = 32 * 1024 * 1024;
-    loop {
-        if cancelled
-            .map(|cancelled| cancelled.load(Ordering::Relaxed))
-            .unwrap_or(false)
-        {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "copy cancelled"));
-        }
-        let n = src.read(buf)?;
-        if n == 0 {
-            break;
-        }
-        dst.write_all(&buf[..n])?;
-        let n = n as u64;
-        total += n;
-        on_bytes(n);
-        if media == MediaKind::Hdd {
-            pace_hdd_writeback(dst, total, &mut next_pace_at);
-        }
-    }
     Ok(total)
 }
 
@@ -951,76 +491,45 @@ pub(crate) fn copy_symlink_atomic(src: &Path, dst: &Path) -> io::Result<()> {
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
     ensure_no_symlink_ancestors(parent)?;
     fs::create_dir_all(parent)?;
-    let staged = tempfile::Builder::new()
+    let prior = destination_state(dst)?;
+    let mut staged = tempfile::Builder::new()
         .prefix(".copy-rs-partial-")
-        .tempfile_in(parent)?
+        .make_in(parent, |slot| symlink(&target, slot))?
         .into_temp_path();
-    let staged_path: &Path = staged.as_ref();
-    fs::remove_file(staged_path)?;
-    symlink(target, staged_path)?;
-
-    let rollback = move_directory_to_rollback(dst)?;
-    if let Err(error) = persist_temp_path(staged, dst) {
-        restore_rollback_path(rollback.as_deref(), dst);
-        return Err(error);
-    }
-    if let Some(rollback) = rollback {
-        remove_path_local_if_exists(&rollback)?;
-    }
+    let expected = staged.symlink_metadata()?;
+    run_test_hook("before-publication", dst);
+    check_staged_name(&mut staged, &expected)?;
+    publish_staged(staged, dst, prior)?;
     Ok(())
 }
 
-pub(crate) fn copy_hardlink_atomic(existing: &Path, dst: &Path) -> io::Result<()> {
+pub(crate) fn copy_hardlink_atomic(
+    existing: &Path,
+    id: PublishedId,
+    dst: &Path,
+    verify: Option<(&Path, &mut VerificationBuffers)>,
+) -> io::Result<()> {
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
     ensure_no_symlink_ancestors(parent)?;
     fs::create_dir_all(parent)?;
-    let staged = tempfile::Builder::new()
+    let prior = destination_state(dst)?;
+    let expected = existing.symlink_metadata()?;
+    if !expected.is_file() || (expected.dev(), expected.ino()) != id {
+        return Err(io::Error::other(
+            "hardlink anchor changed after publication",
+        ));
+    }
+    let mut staged = tempfile::Builder::new()
         .prefix(".copy-rs-partial-")
-        .tempfile_in(parent)?
+        .make_in(parent, |slot| fs::hard_link(existing, slot))?
         .into_temp_path();
-    let staged_path: &Path = staged.as_ref();
-    fs::remove_file(staged_path)?;
-    fs::hard_link(existing, staged_path)?;
-    let rollback = move_directory_to_rollback(dst)?;
-    if let Err(error) = persist_temp_path(staged, dst) {
-        restore_rollback_path(rollback.as_deref(), dst);
-        return Err(error);
+    run_test_hook("before-publication", dst);
+    check_staged_name(&mut staged, &expected)?;
+    if let Some((src, buffers)) = verify {
+        verify_regular_file_pair_with_buffers(src, staged.as_ref(), buffers)?;
     }
-    if let Some(rollback) = rollback {
-        remove_path_local_if_exists(&rollback)?;
-    }
+    publish_staged(staged, dst, prior)?;
     Ok(())
-}
-
-fn reserve_rollback_path(parent: &Path) -> io::Result<PathBuf> {
-    let path = tempfile::Builder::new()
-        .prefix(".copy-rs-rollback-")
-        .tempdir_in(parent)?
-        .keep();
-    fs::remove_dir(&path)?;
-    Ok(path)
-}
-
-fn move_directory_to_rollback(destination: &Path) -> io::Result<Option<PathBuf>> {
-    let is_directory = fs::symlink_metadata(destination)
-        .map(|metadata| metadata.file_type().is_dir())
-        .unwrap_or(false);
-    if !is_directory {
-        return Ok(None);
-    }
-    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
-    let rollback = reserve_rollback_path(parent)?;
-    if let Err(error) = fs::rename(destination, &rollback) {
-        let _ = fs::remove_dir(&rollback);
-        return Err(error);
-    }
-    Ok(Some(rollback))
-}
-
-fn restore_rollback_path(rollback: Option<&Path>, destination: &Path) {
-    if let Some(rollback) = rollback {
-        let _ = fs::rename(rollback, destination);
-    }
 }
 
 pub(crate) fn ensure_directory_target(path: &Path, replace_conflict: bool) -> io::Result<()> {
@@ -1029,104 +538,35 @@ pub(crate) fn ensure_directory_target(path: &Path, replace_conflict: bool) -> io
     }
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_dir() => Ok(()),
-        Ok(_) if replace_conflict => {
-            let parent = path.parent().unwrap_or_else(|| Path::new("."));
-            let rollback = reserve_rollback_path(parent)?;
-            fs::rename(path, &rollback)?;
-            match fs::create_dir_all(path) {
-                Ok(()) => remove_path_local_if_exists(&rollback),
-                Err(error) => {
-                    restore_rollback_path(Some(&rollback), path);
-                    Err(error)
-                }
+        Ok(meta) if replace_conflict => {
+            let rollback = reserve_existing(path, &meta, false)?;
+            // create_dir_all would accept an unexpected replacement or a
+            // link to a directory installed between rename and mkdir.
+            if let Err(error) = fs::create_dir(path) {
+                return Err(restore_or_retain(Some(&rollback), path, error));
             }
+            rollback.finish(path)
         }
-        Ok(_) => fs::create_dir_all(path),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "directory target is not a directory",
+        )),
         Err(err) if err.kind() == io::ErrorKind::NotFound => fs::create_dir_all(path),
         Err(err) => Err(err),
     }
 }
 
-pub(crate) fn copy_path_recursive(src: &Path, dst: &Path) -> io::Result<()> {
-    copy_path_recursive_with_buffer(src, dst, &mut Vec::new())
-}
-
-fn copy_path_recursive_with_buffer(src: &Path, dst: &Path, buffer: &mut Vec<u8>) -> io::Result<()> {
-    let meta = fs::symlink_metadata(src)?;
-    if meta.file_type().is_symlink() {
-        copy_symlink_atomic(src, dst)?;
-        return Ok(());
-    }
-    if meta.is_file() {
-        let _ =
-            copy_file_preserve_with_progress_buffer(src, dst, MediaKind::Other, buffer, |_| {})?;
-        return Ok(());
-    }
-
-    ensure_no_symlink_ancestors(dst.parent().unwrap_or_else(|| Path::new(".")))?;
-    fs::create_dir_all(dst)?;
-    fs::set_permissions(dst, fs::Permissions::from_mode(meta.permissions().mode()))?;
-    for ent in fs::read_dir(src)? {
-        let ent = ent?;
-        let child_src = ent.path();
-        let child_dst = dst.join(ent.file_name());
-        copy_path_recursive_with_buffer(&child_src, &child_dst, buffer)?;
-    }
-    let atime = FileTime::from_last_access_time(&meta);
-    let mtime = FileTime::from_last_modification_time(&meta);
-    let _ = set_file_times(dst, atime, mtime);
-    Ok(())
-}
-
-pub(crate) fn preserve_directory_times_tree(
-    src_root: &Path,
+pub(crate) fn preserve_directory_times_tree<'a>(
     dst_base: &Path,
     include_root: bool,
     src_base: &OsStr,
-    dir_times: Option<&[ManifestDirTimeEntry]>,
+    entries: impl IntoIterator<Item = &'a ManifestDirTimeEntry>,
 ) -> io::Result<()> {
-    if let Some(entries) = dir_times {
-        // Manifest entries are stored in postorder so child timestamps are set first.
-        for entry in entries {
-            let dst_dir =
-                map_dir_dest_relative_path(include_root, src_base, &entry.relative_path, dst_base);
-            set_directory_times_checked(&dst_dir, entry.atime, entry.mtime).map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!(
-                        "set directory timestamps for '{}': {error}",
-                        dst_dir.display()
-                    ),
-                )
-            })?;
-        }
-        return Ok(());
-    }
-
-    let mut dirs: Vec<(PathBuf, FileTime, FileTime)> = Vec::new();
-    for entry in crate::runtime::scan_walk(src_root) {
-        let entry = entry.map_err(|err| io::Error::other(err.to_string()))?;
-        if !entry.file_type().is_dir() {
-            continue;
-        }
-        // Read metadata while the walker still owns the entry. Looking up all
-        // directories after traversal can observe atime after read_dir has
-        // already updated it.
-        let metadata = entry
-            .metadata()
-            .or_else(|_| fs::symlink_metadata(entry.path()))?;
-        dirs.push((
-            entry.path().to_path_buf(),
-            FileTime::from_last_access_time(&metadata),
-            FileTime::from_last_modification_time(&metadata),
-        ));
-    }
-    dirs.sort_by_key(|(path, _, _)| std::cmp::Reverse(path.components().count()));
-
-    for (src_dir, atime, mtime) in dirs {
-        let relative_path = src_dir.strip_prefix(src_root).unwrap_or(Path::new(""));
-        let dst_dir = map_dir_dest_relative_path(include_root, src_base, relative_path, dst_base);
-        set_directory_times_checked(&dst_dir, atime, mtime).map_err(|error| {
+    // Manifest entries are stored in postorder so child timestamps are set first.
+    for entry in entries {
+        let dst_dir =
+            map_dir_dest_relative_path(include_root, src_base, &entry.relative_path, dst_base);
+        set_directory_times_checked(&dst_dir, entry.atime, entry.mtime).map_err(|error| {
             io::Error::new(
                 error.kind(),
                 format!(
@@ -1140,370 +580,7 @@ pub(crate) fn preserve_directory_times_tree(
 }
 
 fn set_directory_times_checked(path: &Path, atime: FileTime, mtime: FileTime) -> io::Result<()> {
-    ensure_no_symlink_ancestors(path.parent().unwrap_or_else(|| Path::new(".")))?;
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotADirectory,
-            format!(
-                "directory timestamp target is not a directory: {}",
-                path.display()
-            ),
-        ));
-    }
-    set_file_times(path, atime, mtime)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn staged_writes_use_exclusive_fd_not_reopened_path() {
-        let root = tempfile::tempdir().unwrap();
-        let source = root.path().join("source");
-        fs::write(&source, b"new bytes").unwrap();
-        let (fd, mut stage) = create_staged_file(root.path()).unwrap();
-        let path: &Path = stage.as_ref();
-        let original = root.path().join("original");
-        fs::rename(path, &original).unwrap();
-        fs::write(path, b"unrelated").unwrap();
-        let mut reported = 0;
-        let copied = copy_file_preserve_with_progress_buffer_inner(
-            &source,
-            path,
-            MediaKind::Other,
-            &mut Vec::new(),
-            Some(fd),
-            None,
-            |bytes| reported += bytes,
-        )
-        .unwrap();
-        assert_eq!((copied, reported), (9, 9));
-        assert_eq!(fs::read(path).unwrap(), b"unrelated");
-        assert_eq!(fs::read(original).unwrap(), b"new bytes");
-        stage.disable_cleanup(true);
-    }
-
-    #[test]
-    fn preallocation_for_buffered_fallback_does_not_set_eof_or_offset() {
-        let root = tempfile::tempdir().unwrap();
-        let src = root.path().join("source");
-        fs::write(&src, b"actual data").unwrap();
-        let dst = root.path().join("destination");
-        let mut file = File::create(&dst).unwrap();
-        preallocate_keep_size(&file, 2 * 1024 * 1024);
-        assert_eq!(file.metadata().unwrap().len(), 0);
-        assert_eq!(file.stream_position().unwrap(), 0);
-        let mut progress = 0;
-        let n = copy_buffered(
-            &mut File::open(src).unwrap(),
-            &mut file,
-            &mut [0u8; 4],
-            MediaKind::Other,
-            None,
-            &mut |done| progress += done,
-        )
-        .unwrap();
-        assert_eq!((n, progress), (11, 11));
-        assert_eq!(fs::read(dst).unwrap(), b"actual data");
-    }
-
-    #[test]
-    fn verification_buffers_are_size_aware_reused_and_still_detect_corruption() {
-        let root = tempfile::tempdir().unwrap();
-        let source = root.path().join("source");
-        let destination = root.path().join("destination");
-        let mut buffers = VerificationBuffers::default();
-        fs::write(&source, b"first").unwrap();
-        fs::write(&destination, b"first").unwrap();
-        verify_regular_file_pair_with_buffers(&source, &destination, &mut buffers).unwrap();
-        assert_eq!(buffers.source.len(), 5);
-        assert_eq!(buffers.destination.len(), 5);
-        let allocation = (buffers.source.as_ptr(), buffers.destination.as_ptr());
-        fs::write(&source, b"two").unwrap();
-        fs::write(&destination, b"two").unwrap();
-        verify_regular_file_pair_with_buffers(&source, &destination, &mut buffers).unwrap();
-        assert_eq!(
-            allocation,
-            (buffers.source.as_ptr(), buffers.destination.as_ptr())
-        );
-        fs::write(&destination, b"bad").unwrap();
-        let error =
-            verify_regular_file_pair_with_buffers(&source, &destination, &mut buffers).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert!(error.to_string().contains("SHA-256"));
-        fs::write(&source, []).unwrap();
-        fs::write(&destination, []).unwrap();
-        verify_regular_file_pair_with_buffers(&source, &destination, &mut buffers).unwrap();
-        assert_eq!(
-            allocation,
-            (buffers.source.as_ptr(), buffers.destination.as_ptr())
-        );
-        fs::write(&source, vec![0x5a; 1024 * 1024 + 1]).unwrap();
-        fs::write(&destination, vec![0x5a; 1024 * 1024 + 1]).unwrap();
-        verify_regular_file_pair_with_buffers(&source, &destination, &mut buffers).unwrap();
-        assert_eq!(buffers.source.len(), 1024 * 1024);
-        assert_eq!(buffers.destination.len(), 1024 * 1024);
-    }
-
-    struct ShortReader<'a> {
-        bytes: &'a [u8],
-        maximum: usize,
-        interrupt_once: bool,
-    }
-
-    impl Read for ShortReader<'_> {
-        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            if self.interrupt_once {
-                self.interrupt_once = false;
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            let count = self.maximum.min(buffer.len()).min(self.bytes.len());
-            buffer[..count].copy_from_slice(&self.bytes[..count]);
-            self.bytes = &self.bytes[count..];
-            Ok(count)
-        }
-    }
-
-    #[test]
-    fn sha_verification_keeps_uneven_short_reads_interrupts_and_length_failures_correct() {
-        let mut buffers = VerificationBuffers::default();
-        let mut source = ShortReader {
-            bytes: b"the complete payload",
-            maximum: 3,
-            interrupt_once: true,
-        };
-        let mut destination = ShortReader {
-            bytes: b"the complete payload",
-            maximum: 7,
-            interrupt_once: false,
-        };
-        verify_streams(&mut source, &mut destination, &mut buffers, 8).unwrap();
-        assert!(verify_streams(&mut &b"short"[..], &mut &b"longer"[..], &mut buffers, 8).is_err());
-        struct FailedReader;
-        impl Read for FailedReader {
-            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
-                Err(io::ErrorKind::PermissionDenied.into())
-            }
-        }
-        let error =
-            verify_streams(&mut FailedReader, &mut &b"data"[..], &mut buffers, 8).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-    }
-
-    #[test]
-    fn recursive_backup_buffer_stays_lazy_and_preserves_tree_metadata_and_symlinks() {
-        let root = tempfile::tempdir().unwrap();
-        let source = root.path().join("source");
-        let destination = root.path().join("destination");
-        fs::create_dir_all(source.join("nested")).unwrap();
-        fs::write(source.join("nested/empty"), []).unwrap();
-        symlink("nested/empty", source.join("link")).unwrap();
-        fs::set_permissions(source.join("nested"), fs::Permissions::from_mode(0o750)).unwrap();
-        let timestamp = FileTime::from_unix_time(1_600_000_000, 123);
-        set_file_times(source.join("nested"), timestamp, timestamp).unwrap();
-        let mut buffer = Vec::new();
-        copy_path_recursive_with_buffer(&source, &destination, &mut buffer).unwrap();
-        assert_eq!(buffer.capacity(), 0);
-        assert_eq!(fs::read(destination.join("nested/empty")).unwrap(), b"");
-        assert_eq!(
-            fs::read_link(destination.join("link")).unwrap(),
-            PathBuf::from("nested/empty")
-        );
-        let copied_metadata = fs::metadata(destination.join("nested")).unwrap();
-        assert_eq!(copied_metadata.mode() & 0o777, 0o750);
-        assert_eq!(
-            FileTime::from_last_modification_time(&copied_metadata),
-            timestamp
-        );
-        fs::write(source.join("nested/one"), b"one").unwrap();
-        fs::write(source.join("nested/two"), b"two").unwrap();
-        copy_path_recursive_with_buffer(&source, &root.path().join("nonempty"), &mut buffer)
-            .unwrap();
-        assert_eq!(
-            fs::read(root.path().join("nonempty/nested/one")).unwrap(),
-            b"one"
-        );
-        assert_eq!(
-            fs::read(root.path().join("nonempty/nested/two")).unwrap(),
-            b"two"
-        );
-    }
-
-    #[test]
-    fn transfer_buffer_reuses_storage_and_respects_small_chunks() {
-        let mut buffer = Vec::new();
-        assert_eq!(transfer_buffer(&mut buffer, 256 * 1024).len(), 256 * 1024);
-        let allocation = buffer.as_ptr();
-        assert_eq!(transfer_buffer(&mut buffer, 64 * 1024).len(), 64 * 1024);
-        assert_eq!(buffer.as_ptr(), allocation);
-    }
-
-    #[test]
-    fn atomic_empty_copy_does_not_allocate_transfer_buffer() {
-        let root = tempfile::tempdir().unwrap();
-        let source = root.path().join("source");
-        let destination = root.path().join("destination");
-        fs::write(&source, []).unwrap();
-        fs::write(&destination, b"old content").unwrap();
-        let mut buffer = Vec::new();
-        copy_file_preserve_atomic_with_progress_buffer(
-            &source,
-            &destination,
-            MediaKind::Nvme,
-            &mut buffer,
-            |_| {},
-        )
-        .unwrap();
-        assert_eq!(buffer.capacity(), 0);
-        assert_eq!(fs::read(destination).unwrap(), b"");
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    #[test]
-    fn destination_open_traverses_searchable_non_readable_ancestor() {
-        let root = tempfile::tempdir().expect("temporary directory");
-        let restricted = root.path().join("search-only");
-        let parent = restricted.join("destination");
-        fs::create_dir_all(&parent).expect("create destination parent");
-        fs::set_permissions(&restricted, fs::Permissions::from_mode(0o111))
-            .expect("make ancestor search-only");
-
-        let destination = parent.join("copied-file");
-        let opened = open_destination_for_update(&destination);
-        fs::set_permissions(&restricted, fs::Permissions::from_mode(0o700))
-            .expect("restore ancestor permissions");
-
-        let mut file = opened.expect("open destination through search-only ancestor");
-        file.write_all(b"copied").expect("write destination");
-        file.flush().expect("flush destination");
-        assert_eq!(fs::read(destination).expect("read destination"), b"copied");
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    #[test]
-    fn directory_capability_walk_rejects_symlink_component() {
-        let root = tempfile::tempdir().expect("temporary directory");
-        let actual = root.path().join("actual");
-        let link = root.path().join("link");
-        fs::create_dir(&actual).expect("create actual directory");
-        symlink(&actual, &link).expect("create directory symlink");
-
-        assert!(open_directory_nofollow(&link).is_err());
-    }
-
-    #[test]
-    fn copy_file_range_permission_errors_fall_back_only_on_android() {
-        for errno in [nix::libc::EACCES, nix::libc::EPERM] {
-            assert!(copy_file_range_should_fallback_for_platform(
-                Some(errno),
-                true
-            ));
-            assert!(!copy_file_range_should_fallback_for_platform(
-                Some(errno),
-                false
-            ));
-        }
-    }
-
-    #[test]
-    fn copy_file_range_unsupported_errors_fall_back_on_all_platforms() {
-        for errno in [
-            nix::libc::EXDEV,
-            nix::libc::EINVAL,
-            nix::libc::ENOSYS,
-            nix::libc::EOPNOTSUPP,
-        ] {
-            assert!(copy_file_range_should_fallback_for_platform(
-                Some(errno),
-                false
-            ));
-        }
-        assert!(!copy_file_range_should_fallback_for_platform(
-            Some(nix::libc::EIO),
-            true
-        ));
-        assert!(!copy_file_range_should_fallback_for_platform(None, true));
-    }
-
-    #[test]
-    fn verification_detects_post_copy_corruption() {
-        let root = tempfile::tempdir().expect("temporary directory");
-        let source = root.path().join("source");
-        let destination = root.path().join("destination");
-        fs::write(&source, b"verified bytes").expect("write source");
-        copy_file_preserve_atomic_with_progress_buffer(
-            &source,
-            &destination,
-            MediaKind::Other,
-            &mut Vec::new(),
-            |_| {},
-        )
-        .expect("copy source");
-        verify_regular_file_pair(&source, &destination).expect("matching files verify");
-        fs::write(&destination, b"corrupt").expect("corrupt destination");
-        assert!(verify_regular_file_pair(&source, &destination).is_err());
-    }
-
-    #[test]
-    fn sparse_copy_preserves_logical_length_and_hole_when_supported() {
-        let root = tempfile::tempdir().expect("temporary directory");
-        let source = root.path().join("sparse-source");
-        let destination = root.path().join("sparse-destination");
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&source)
-            .expect("create sparse source");
-        file.seek(SeekFrom::Start(1024 * 1024))
-            .expect("seek sparse hole");
-        file.write_all(b"tail").expect("write sparse tail");
-        file.flush().expect("flush sparse source");
-        let source_blocks = source.metadata().expect("source metadata").blocks();
-        if source_blocks * 512 >= source.metadata().expect("source metadata").len() {
-            return;
-        }
-        copy_file_preserve(&source, &destination).expect("copy sparse source");
-        assert_eq!(
-            destination.metadata().expect("destination metadata").len(),
-            1024 * 1024 + 4
-        );
-        assert_eq!(
-            destination
-                .metadata()
-                .expect("destination metadata")
-                .blocks(),
-            source_blocks
-        );
-        verify_regular_file_pair(&source, &destination).expect("verify sparse copy");
-    }
-
-    #[test]
-    fn cancellation_is_observed_before_writing() {
-        let root = tempfile::tempdir().expect("temporary directory");
-        let source = root.path().join("source");
-        let destination = root.path().join("destination");
-        fs::write(&source, b"cancelled").expect("write source");
-        let cancelled = AtomicBool::new(true);
-        let mut buffer = vec![0u8; 4096];
-        let mut callback = |_| {};
-        let source_file = File::open(&source).expect("open source");
-        let destination_file = File::create(&destination).expect("create destination");
-        let error = copy_buffered(
-            &mut source_file.try_clone().expect("clone source"),
-            &mut destination_file.try_clone().expect("clone destination"),
-            &mut buffer,
-            MediaKind::Other,
-            Some(&cancelled),
-            &mut callback,
-        )
-        .expect_err("cancelled copy must fail");
-        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
-        assert_eq!(
-            destination.metadata().expect("destination metadata").len(),
-            0
-        );
-    }
+    let directory = fsx::delete::Directory::open_for_sync(path)?;
+    filetime::set_file_handle_times(&directory, Some(atime), Some(mtime))?;
+    directory.sync_all()
 }
